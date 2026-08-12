@@ -5,6 +5,8 @@ import sys
 import argparse
 import subprocess
 import json
+import csv
+import io
 import re
 import shutil
 from pathlib import Path
@@ -18,7 +20,7 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 class Config:
     """Configuration management for the p tool."""
@@ -1203,9 +1205,10 @@ def format_debug_info(projects):
             continue
             
         has_debug_info = (
-            debug_data.get('technologies') or 
-            debug_data.get('todos') or 
-            debug_data.get('issues')
+            debug_data.get('technologies') or
+            debug_data.get('todos') or
+            debug_data.get('issues') or
+            debug_data.get('ideas')
         )
         
         if not has_debug_info:
@@ -1286,15 +1289,61 @@ def format_debug_info(projects):
                     output.append(f"  • {ideas_info['file']} ({ideas_info['lines']} lines)")
         
         output.append("")  # Add blank line between projects
-    
+
     return '\n'.join(output)
+
+def format_csv(projects: List[Dict[str, Union[str, int, float, Path, List[str], None]]]) -> str:
+    """Format projects as CSV output."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow([
+        'folder', 'name', 'branch', 'git_status', 'technologies',
+        'todo_inline', 'todo_total', 'issue_open', 'issue_total',
+        'ideas_open', 'ideas_total', 'importance_score', 'path'
+    ])
+
+    for project in projects:
+        todo_metrics = project.get('todo_metrics') or {}
+        issue_metrics = project.get('issue_metrics') or {}
+        ideas_metrics = project.get('ideas_metrics') or {}
+
+        todo_inline = sum(todo_metrics.get('inline', {}).values()) if todo_metrics else 0
+        todo_total = todo_metrics.get('total_items', project.get('todo_lines', 0))
+
+        issue_items = issue_metrics.get('items', {}) if issue_metrics else {}
+        issue_open = issue_items.get('open', 0)
+        issue_total = issue_items.get('total', project.get('issue_lines', 0))
+
+        ideas_items = ideas_metrics.get('items', {}) if ideas_metrics else {}
+        ideas_open = ideas_items.get('open', 0)
+        ideas_total = ideas_items.get('total', project.get('ideas_lines', 0))
+
+        writer.writerow([
+            project['folder'],
+            project['name'],
+            project['branch'] or '',
+            project['git_status'] or '',
+            '; '.join(project['technologies']) if project['technologies'] else '',
+            todo_inline,
+            todo_total,
+            issue_open,
+            issue_total,
+            ideas_open,
+            ideas_total,
+            project['importance_score'],
+            str(project['path']),
+        ])
+
+    return buffer.getvalue()
 
 def main():
     parser = argparse.ArgumentParser(description='Summarize projects in a directory')
     parser.add_argument('folder', nargs='?', default='.', help='Directory to scan (default: current directory)')
     parser.add_argument('-s', '--sort', choices=['alpha', 'modified', 'created', 'importance'], 
                        default='importance', help='Sort projects by alpha, modified, created date, or importance (issues, git status, TODOs)')
-    parser.add_argument('-j', '--json', action='store_true', help='Output results as JSON')
+    output_format = parser.add_mutually_exclusive_group()
+    output_format.add_argument('-j', '--json', action='store_true', help='Output results as JSON')
+    output_format.add_argument('--csv', action='store_true', help='Output results as CSV')
     parser.add_argument('-V', '--verbose', action='store_true', help='Show debug information about sources of TODOs, issues, and technologies')
     parser.add_argument('--no-progress', action='store_true', help='Disable progress indicators')
     parser.add_argument('--exclude', action='append', help='Additional directories to exclude (can be used multiple times)')
@@ -1335,6 +1384,8 @@ def main():
     if not projects:
         if args.json:
             print(json.dumps({"projects": [], "scan_path": str(scan_path)}))
+        elif args.csv:
+            print(format_csv([]), end='')
         else:
             print(f"No projects found in {scan_path}")
         return
@@ -1377,6 +1428,8 @@ def main():
             "total_projects": len(projects)
         }
         print(json.dumps(output, indent=2))
+    elif args.csv:
+        print(format_csv(projects), end='')
     else:
         print()
         

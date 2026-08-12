@@ -14,7 +14,7 @@ This is "p" (peep) - a sophisticated command-line tool for analyzing and summari
 
 ### Design
 
-`p` is a comprehensive Python script (version 1.0.0) for analyzing software projects with the following capabilities:
+`p` is a comprehensive Python script (version 1.1.0) for analyzing software projects with the following capabilities:
 
 - **Recursive Directory Scanning**: Configurable depth limits and smart exclusion of common build/cache directories
 - **Project Detection**: Identifies projects via README files, package manifests, git repositories, and code patterns
@@ -22,7 +22,7 @@ This is "p" (peep) - a sophisticated command-line tool for analyzing and summari
 - **Git Integration**: Shows branch names, commit status, and sync state with remote repositories
 - **Enhanced TODO/Issue Tracking**: Structured parsing of markdown files plus inline code comment scanning
 - **Importance Scoring**: Intelligent prioritization based on open issues, git changes, and pending TODOs
-- **Multiple Output Formats**: Rich terminal tables or JSON for programmatic use
+- **Multiple Output Formats**: Rich terminal tables, JSON, or CSV for programmatic use
 - **Configuration Support**: TOML-based configuration with user and project-specific overrides
 
 ## Development Commands
@@ -76,7 +76,8 @@ p [folder] [options]
 
 ### Core Options
 - `-s, --sort [alpha|modified|created|importance]`: Sort projects (default: importance)
-- `-j, --json`: Output results as JSON
+- `-j, --json`: Output results as JSON (mutually exclusive with `--csv`)
+- `--csv`: Output results as CSV, one row per project (mutually exclusive with `-j`)
 - `-V, --verbose`: Show debug information about sources of TODOs, issues, and technologies
 - `--show-name`: Include Name column in table output (off by default for compact display)
 - `--no-progress`: Disable progress indicators
@@ -93,4 +94,5 @@ Supports TOML configuration files:
 ### Output Formats
 - **Table**: Rich Unicode terminal tables with responsive sizing
 - **JSON**: Structured data with full metadata for programmatic use
+- **CSV**: One flattened row per project (`--csv`) for spreadsheets and quick scripting
 - **Verbose**: Additional debug information showing technology detection sources

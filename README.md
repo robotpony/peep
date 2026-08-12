@@ -33,7 +33,7 @@ Scanning /Users/username/projects...
 - **Importance Scoring**: Smart sorting that prioritizes projects with issues, git changes, or TODOs
 - **Flexible Display**: Compact view by default, optional name column for additional project information
 - **Configurable**: Extensive configuration support via TOML files
-- **Multiple Output Formats**: Table (default) or JSON for programmatic use
+- **Multiple Output Formats**: Table (default), JSON, or CSV for programmatic use
 - **Deep Scanning**: Recursively scans subdirectories with configurable depth limits
 - **Filtering**: Skip unwanted directories like node_modules, .git, __pycache__
 
@@ -60,6 +60,9 @@ Scanning /Users/username/projects...
 
 # JSON output for scripts (always includes all data)
 ./p -j /path/to/projects
+
+# CSV output for spreadsheets (one row per project)
+./p --csv /path/to/projects > projects.csv
 
 # Verbose mode with debug information
 ./p -V /path/to/projects
@@ -112,6 +115,10 @@ ideas_extensions = [".md", ".txt", ""]
 "svelte" = "Svelte"
 "@nestjs/core" = "NestJS"
 ```
+
+### CSV Output
+
+`--csv` writes one row per project with these columns: `folder`, `name`, `branch`, `git_status`, `technologies` (semicolon-separated), `todo_inline`, `todo_total`, `issue_open`, `issue_total`, `ideas_open`, `ideas_total`, `importance_score`, `path`. Use `-j`/`--json` instead if you need the full nested metrics (per-file sources, priority counts, labels).
 
 ## Git Status Indicators
 
@@ -171,7 +178,8 @@ Projects are automatically scored based on:
 ## Options
 
 - `-s, --sort [alpha|modified|created|importance]`: Sort projects
-- `-j, --json`: Output results as JSON
+- `-j, --json`: Output results as JSON (mutually exclusive with `--csv`)
+- `--csv`: Output results as CSV, one row per project (mutually exclusive with `-j`)
 - `-V, --verbose`: Show debug information about sources of TODOs, issues, ideas, and technologies
 - `--show-name`: Include Name column in table output (off by default for compact display)
 - `--no-progress`: Disable progress indicators  

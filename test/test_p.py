@@ -3,6 +3,7 @@
 import unittest
 import tempfile
 import shutil
+import io
 from pathlib import Path
 import sys
 import os
@@ -524,6 +525,45 @@ def main():
         # Should show the relative path from scan root
         self.assertEqual(project_info['folder'], "nested/project")
         self.assertNotEqual(project_info['folder'], ".")
+
+    def test_format_csv_header_and_row(self):
+        """Test CSV output includes a header and one row per project."""
+        (self.test_path / "README.md").write_text("# CSV Project")
+        (self.test_path / "TODO.md").write_text("- open item\n- [x] done item\n")
+
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        csv_output = p_module.format_csv([project])
+
+        rows = list(p_module.csv.reader(io.StringIO(csv_output)))
+        self.assertEqual(rows[0][:5], ['folder', 'name', 'branch', 'git_status', 'technologies'])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1][0], self.test_path.name)
+
+    def test_format_csv_empty_projects(self):
+        """Test CSV output with no projects still returns a header row."""
+        csv_output = p_module.format_csv([])
+        rows = list(p_module.csv.reader(io.StringIO(csv_output)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], 'folder')
+
+    def test_format_debug_info_ideas_only(self):
+        """Test that verbose debug output isn't skipped when only Ideas debug info exists."""
+        ideas_dir = self.test_path / "ideas"
+        ideas_dir.mkdir()
+        (ideas_dir / "IDEAS.md").write_text("- A neat idea\n")
+        (self.test_path / "README.md").write_text("# Ideas Only Project")
+
+        project = p_module.get_project_info(self.test_path, collect_debug=True, scan_root=self.test_path)
+
+        # Force technologies/todos/issues debug to be empty so only 'ideas' has data,
+        # isolating the bug where format_debug_info ignored the 'ideas' key.
+        project['debug']['technologies'] = []
+        project['debug']['todos'] = []
+        project['debug']['issues'] = []
+
+        debug_output = p_module.format_debug_info([project])
+        self.assertIn("Ideas Sources:", debug_output)
+        self.assertIn("IDEAS.md", debug_output)
 
 if __name__ == '__main__':
     unittest.main()
