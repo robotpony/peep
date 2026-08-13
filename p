@@ -20,7 +20,36 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.1.0"
+VERSION = "1.5.0"
+
+# Default point values for health scoring (see HEALTH.md). Kept separate from
+# Config.health_weights so a partial [health_weights] override in a TOML file
+# doesn't silently drop the rest of the defaults.
+DEFAULT_HEALTH_WEIGHTS = {
+    'tests': 25,
+    'ci': 20,
+    'license': 10,
+    'readme': 10,
+    'remote': 10,
+    'recency': 25,
+    'stagnation_penalty': 20,
+}
+
+HEALTH_SIGNAL_LABELS = {
+    'tests': 'Has tests',
+    'ci': 'Has CI config',
+    'license': 'Has a license',
+    'readme': 'Has a real README',
+    'remote': 'Has a git remote configured',
+    'recency': 'Recent commit activity',
+}
+
+# Table headers for the TODO/Issue columns. Literal hashtags rather than
+# "TODOs"/"Issues" so the column's meaning doesn't need a docs lookup. Ideas
+# isn't given a default-table column (see README's Display Format section);
+# it stays available via -V, --json, --csv, and the narrow-terminal layout.
+TODO_COLUMN_HEADER = "#todo"
+ISSUE_COLUMN_HEADER = "#issue"
 
 class Config:
     """Configuration management for the p tool."""
@@ -34,7 +63,22 @@ class Config:
         self.git_timeout = 5
         self.max_scan_depth = 10
         self.show_progress = True
-        
+
+        # Importance scoring: recency configuration
+        # Ensures actively-modified projects surface even when they have no
+        # tracked TODOs/issues/ideas. Score decays linearly to 0 over
+        # recency_score_days, capped at recency_score_max for same-day activity.
+        self.recency_score_max = 100
+        self.recency_score_days = 90
+
+        # Health scoring configuration (see HEALTH.md for the spec).
+        # health_weights holds only user overrides; defaults live in
+        # DEFAULT_HEALTH_WEIGHTS and are merged in at scoring time, same
+        # pattern as custom_tech_files/custom_package_deps below.
+        self.health_recency_days = 180
+        self.health_stagnant_days = 365
+        self.health_weights = {}
+
         # Issue tracking configuration
         self.issue_subfolders = ['bugs', 'issues', 'tasks', 'docs', 'design']
         self.issue_file_patterns = ['ISSUES', 'BUGS', 'BUG', 'ISSUE']
@@ -207,6 +251,87 @@ def get_git_branch(project_path: Union[str, Path]) -> Optional[str]:
     # Cache the result (including None)
     _git_cache[project_path_str] = branch
     return branch
+
+def normalize_repo_url(url: str) -> str:
+    """Convert a git remote URL into a browsable HTTPS URL.
+
+    Handles scp-like syntax (git@host:owner/repo.git) and ssh:// URLs in
+    addition to plain https:// remotes, and strips the trailing .git suffix.
+    """
+    url = url.strip()
+    if url.endswith('.git'):
+        url = url[:-4]
+
+    # scp-like syntax: git@host:owner/repo
+    scp_match = re.match(r'^[\w.-]+@([^:]+):(.+)$', url)
+    if scp_match:
+        host, path = scp_match.groups()
+        return f'https://{host}/{path}'
+
+    # ssh://[user@]host/owner/repo
+    if url.startswith('ssh://'):
+        ssh_match = re.match(r'^ssh://(?:[^@/]+@)?([^/]+)/(.+)$', url)
+        if ssh_match:
+            host, path = ssh_match.groups()
+            return f'https://{host}/{path}'
+
+    return url
+
+def get_git_remote_url(project_path: Union[str, Path]) -> Optional[str]:
+    """Get the project's git remote 'origin' URL, normalized for browser use."""
+    project_path_str = str(project_path)
+    cache_key = f"{project_path_str}_remote_url"
+
+    if cache_key in _git_cache:
+        return _git_cache[cache_key]
+
+    remote_url = None
+    try:
+        result = subprocess.run(
+            ['git', 'config', '--get', 'remote.origin.url'],
+            cwd=project_path,
+            capture_output=True,
+            text=True,
+            timeout=config.git_timeout,
+            shell=False
+        )
+        if result.returncode == 0:
+            raw_url = result.stdout.strip()
+            if raw_url:
+                remote_url = normalize_repo_url(raw_url)
+    except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
+        remote_url = None
+
+    _git_cache[cache_key] = remote_url
+    return remote_url
+
+def get_git_last_commit_time(project_path: Union[str, Path]) -> Optional[float]:
+    """Get the Unix timestamp of the last commit, or None if there isn't one."""
+    project_path_str = str(project_path)
+    cache_key = f"{project_path_str}_last_commit"
+
+    if cache_key in _git_cache:
+        return _git_cache[cache_key]
+
+    last_commit_time = None
+    try:
+        result = subprocess.run(
+            ['git', 'log', '-1', '--format=%ct'],
+            cwd=project_path,
+            capture_output=True,
+            text=True,
+            timeout=config.git_timeout,
+            shell=False
+        )
+        if result.returncode == 0:
+            output = result.stdout.strip()
+            if output:
+                last_commit_time = float(output)
+    except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError, ValueError):
+        last_commit_time = None
+
+    _git_cache[cache_key] = last_commit_time
+    return last_commit_time
 
 def _has_python_files(project_path: Path) -> bool:
     """Check if the project contains Python files."""
@@ -481,8 +606,90 @@ def _has_any_code_files(project_path: Path) -> bool:
                         
     except (PermissionError, OSError):
         pass
-        
+
     return False
+
+def _has_tests(project_path: Path) -> bool:
+    """Check for a tests directory with code files, a pytest config marker,
+    or test_*/​*_test source files in the project root. Cheap heuristic, not
+    exhaustive, see HEALTH.md."""
+    code_extensions = {
+        '.py', '.js', '.ts', '.jsx', '.tsx', '.rs', '.go', '.java', '.cpp', '.c',
+        '.php', '.rb', '.swift', '.kt', '.scala', '.clj', '.cs', '.fs', '.vb'
+    }
+
+    try:
+        for dir_name in ('test', 'tests'):
+            dir_path = project_path / dir_name
+            if dir_path.exists() and dir_path.is_dir():
+                for item in dir_path.iterdir():
+                    if item.is_file() and item.suffix.lower() in code_extensions:
+                        return True
+
+        if (project_path / 'pytest.ini').exists():
+            return True
+
+        for fname in ('setup.cfg', 'pyproject.toml'):
+            config_path = project_path / fname
+            if config_path.exists():
+                content = config_path.read_text(encoding='utf-8', errors='ignore')
+                if '[tool:pytest]' in content or '[tool.pytest' in content:
+                    return True
+
+        for item in project_path.iterdir():
+            if item.is_file() and item.suffix.lower() in code_extensions:
+                stem = item.stem.lower()
+                if stem.startswith('test_') or stem.endswith('_test'):
+                    return True
+
+    except (PermissionError, OSError, UnicodeDecodeError):
+        pass
+
+    return False
+
+def _has_ci_config(project_path: Path) -> bool:
+    """Check for CI configuration files from common providers."""
+    try:
+        workflows_dir = project_path / '.github' / 'workflows'
+        if workflows_dir.is_dir():
+            if any(workflows_dir.glob('*.yml')) or any(workflows_dir.glob('*.yaml')):
+                return True
+
+        for fname in ('.gitlab-ci.yml', 'Jenkinsfile'):
+            if (project_path / fname).exists():
+                return True
+
+        if (project_path / '.circleci' / 'config.yml').exists():
+            return True
+
+    except (PermissionError, OSError):
+        pass
+
+    return False
+
+def _has_license(project_path: Path) -> bool:
+    """Check for a LICENSE file in the project root.
+
+    Root-only by design (v1): a subproject inside a monorepo that inherits
+    a parent LICENSE will score this signal as absent. See HEALTH.md's open
+    questions.
+    """
+    return any((project_path / fname).exists() for fname in ('LICENSE', 'LICENSE.md', 'COPYING'))
+
+def _has_real_readme(project_path: Path) -> bool:
+    """Check for a README with more than a title line."""
+    readme_path = project_path / 'README.md'
+    if not readme_path.exists():
+        readme_path = project_path / 'readme.md'
+        if not readme_path.exists():
+            return False
+
+    try:
+        content = readme_path.read_text(encoding='utf-8', errors='ignore')
+        non_blank_lines = [line for line in content.split('\n') if line.strip()]
+        return len(non_blank_lines) > 3
+    except (OSError, UnicodeDecodeError):
+        return False
 
 def count_structured_items(content: str) -> Dict[str, int]:
     """Count top-level unordered list items in markdown content with enhanced completion detection."""
@@ -765,6 +972,26 @@ def count_ideas_lines(project_path: Union[str, Path], debug_info: List[Dict] = N
     metrics = count_ideas_items(project_path, debug_info)
     return metrics['lines']
 
+def calculate_recency_score(mod_time: Union[int, float, None]) -> int:
+    """Score based on how recently a project was modified.
+
+    Decays linearly from recency_score_max (modified today) to 0 at
+    recency_score_days out. Exists so actively-modified projects still
+    surface in importance sort even when they have no TODO.md, ISSUES.md,
+    or IDEAS.md tracked (so the rest of the score would otherwise be 0).
+    """
+    if not mod_time:
+        return 0
+
+    days_since_mod = (datetime.now().timestamp() - mod_time) / 86400
+    if days_since_mod < 0:
+        days_since_mod = 0
+    if days_since_mod >= config.recency_score_days:
+        return 0
+
+    decay_ratio = 1 - (days_since_mod / config.recency_score_days)
+    return round(config.recency_score_max * decay_ratio)
+
 def calculate_importance_score(project: Dict[str, Union[str, int, float, Path, List[str], None]]) -> int:
     """Calculate importance score based on enhanced issue and TODO metrics."""
     score = 0
@@ -800,8 +1027,74 @@ def calculate_importance_score(project: Dict[str, Union[str, int, float, Path, L
     else:
         # Fallback to legacy line count
         score += project.get('todo_lines', 0) * 10
-    
+
+    # Recency: keeps recently-active projects visible even when they carry
+    # no tracked TODOs/issues/ideas
+    score += calculate_recency_score(project.get('mod_time'))
+
     return score
+
+def calculate_health_score(project_path: Union[str, Path], project: Dict) -> Dict[str, Union[int, bool, Dict]]:
+    """Calculate a project health score (0-100) from cheap, local signals.
+
+    Health is deliberately separate from importance: importance measures
+    urgency (open issues, uncommitted changes, TODO density); health
+    measures structural maintainability (tests, CI, license, docs, a
+    backed-up remote, recent activity). A project can be high-importance
+    and high-health (active, well-maintained, with a backlog) or
+    low-importance and low-health (quiet because it's abandoned, not
+    because it's done). See HEALTH.md for the full spec.
+    """
+    project_path = Path(project_path)
+    weights = {**DEFAULT_HEALTH_WEIGHTS, **config.health_weights}
+
+    signal_hits = {
+        'tests': _has_tests(project_path),
+        'ci': _has_ci_config(project_path),
+        'license': _has_license(project_path),
+        'readme': _has_real_readme(project_path),
+        'remote': bool(project.get('repo_url')),
+    }
+    signal_points = {name: (weights.get(name, 0) if hit else 0) for name, hit in signal_hits.items()}
+
+    last_commit_time = get_git_last_commit_time(project_path)
+    recency_weight = weights.get('recency', 0)
+    recency_points = 0
+    if last_commit_time:
+        days_since_commit = max(0.0, (datetime.now().timestamp() - last_commit_time) / 86400)
+        if days_since_commit < config.health_recency_days:
+            decay_ratio = 1 - (days_since_commit / config.health_recency_days)
+            recency_points = round(recency_weight * decay_ratio)
+    signal_points['recency'] = recency_points
+
+    # Stagnation penalty: known open work (tracked TODOs or issues) with no
+    # recent commits. A specific worse-than-quiet failure mode, not just a
+    # missing-points case, see HEALTH.md.
+    issue_metrics = project.get('issue_metrics')
+    todo_metrics = project.get('todo_metrics')
+    has_open_work = bool(
+        (issue_metrics and issue_metrics['items']['open'] > 0) or
+        (todo_metrics and todo_metrics['total_items'] > 0)
+    )
+
+    stagnant = False
+    if has_open_work and last_commit_time is not None:
+        days_since_commit = (datetime.now().timestamp() - last_commit_time) / 86400
+        stagnant = days_since_commit >= config.health_stagnant_days
+
+    stagnation_penalty = weights.get('stagnation_penalty', 0) if stagnant else 0
+
+    score = sum(signal_points.values()) - stagnation_penalty
+    score = max(0, min(100, score))
+
+    return {
+        'score': score,
+        'signal_hits': signal_hits,
+        'signal_points': signal_points,
+        'signal_weights': {name: weights.get(name, 0) for name in signal_points},
+        'stagnant': stagnant,
+        'stagnation_penalty': stagnation_penalty,
+    }
 
 def get_project_info(project_path: Union[str, Path], collect_debug: bool = False, scan_root: Union[str, Path, None] = None) -> Dict[str, Union[str, int, float, Path, List[str], None]]:
     """Get comprehensive information about a project."""
@@ -825,9 +1118,10 @@ def get_project_info(project_path: Union[str, Path], collect_debug: bool = False
     readme_path = project_path / 'README.md'
     project_name = extract_project_name(readme_path) or folder_name
     
-    # Get git branch and status
+    # Get git branch, status, and remote URL
     git_branch = get_git_branch(project_path)
     git_status = get_git_status(project_path)
+    repo_url = get_git_remote_url(project_path)
     
     # Initialize debug info collections
     tech_debug = [] if collect_debug else None
@@ -860,6 +1154,7 @@ def get_project_info(project_path: Union[str, Path], collect_debug: bool = False
         'name': project_name,
         'branch': git_branch,
         'git_status': git_status,
+        'repo_url': repo_url,
         'technologies': technologies,
         'todo_lines': todo_lines,
         'issue_lines': issue_lines,
@@ -883,7 +1178,12 @@ def get_project_info(project_path: Union[str, Path], collect_debug: bool = False
     
     # Calculate importance score
     project_data['importance_score'] = calculate_importance_score(project_data)
-    
+
+    # Calculate health score (see HEALTH.md)
+    health_metrics = calculate_health_score(project_path, project_data)
+    project_data['health_metrics'] = health_metrics
+    project_data['health_score'] = health_metrics['score']
+
     return project_data
 
 def is_project_directory(path: Union[str, Path]) -> bool:
@@ -982,102 +1282,143 @@ def scan_projects(root_path: Union[str, Path], depth: int = 0, collect_debug: bo
     
     return projects
 
-def calculate_column_widths(projects, show_name=False):
-    """Calculate optimal column widths for the table."""
+def format_todo_text(project: Dict) -> str:
+    """Format a project's TODO count as 'inline/total'."""
+    todo_metrics = project.get('todo_metrics')
+    if todo_metrics:
+        inline_total = sum(todo_metrics['inline'].values()) if todo_metrics.get('inline') else 0
+        return f"{inline_total}/{todo_metrics['total_items']}"
+    return str(project.get('todo_lines', 0))
+
+def format_issue_text(project: Dict) -> str:
+    """Format a project's issue count as 'open/total'."""
+    issue_metrics = project.get('issue_metrics')
+    if issue_metrics:
+        return f"{issue_metrics['items']['open']}/{issue_metrics['items']['total']}"
+    return str(project.get('issue_lines', 0))
+
+def format_ideas_text(project: Dict) -> str:
+    """Format a project's ideas count as 'open/total'."""
+    ideas_metrics = project.get('ideas_metrics')
+    if ideas_metrics:
+        return f"{ideas_metrics['items']['open']}/{ideas_metrics['items']['total']}"
+    return str(project.get('ideas_lines', 0))
+
+def format_health_text(project: Dict) -> str:
+    """Format a project's health score, or '-' if it wasn't computed."""
+    health_metrics = project.get('health_metrics')
+    if health_metrics:
+        return str(health_metrics['score'])
+    return '-'
+
+def _fit_widths_to_budget(natural_widths: List[int], budget: int, min_width: int) -> List[int]:
+    """Shrink a list of column widths to fit within budget, one character at a
+    time from whichever column is currently widest, without taking any column
+    below min_width. Caller must ensure budget >= min_width * len(natural_widths)."""
+    widths = list(natural_widths)
+    while sum(widths) > budget:
+        candidates = [i for i, w in enumerate(widths) if w > min_width]
+        if not candidates:
+            break
+        widest_idx = max(candidates, key=lambda i: widths[i])
+        widths[widest_idx] -= 1
+    return widths
+
+def calculate_column_widths(projects, show_name=False) -> Optional[List[int]]:
+    """Calculate optimal column widths for the table.
+
+    Columns fall into two groups when the table needs to shrink to fit the
+    terminal: 'fixed' columns (Git, #todo, #issue, Health) are short,
+    bounded-format counts where truncation hides real data, so they're sized
+    to their natural content and left alone. 'Elastic' columns (Project/Name,
+    Branch, Stack) are free-text and absorb the shrink, in proportion to how
+    much natural width they need, down to config.min_column_width each.
+
+    Ideas doesn't get a default-table column, see TODO_COLUMN_HEADER's
+    comment, it's still scanned and scored, just not displayed here.
+
+    Returns None if even the fixed columns plus a minimum-width elastic
+    column each can't fit the terminal, signalling the caller to fall back
+    to a non-tabular layout.
+    """
     # Get terminal width
     terminal_width = shutil.get_terminal_size().columns
-    
+
     # Minimum widths for headers (conditionally include Name column)
     if show_name:
-        widths = [len("Name"), len("Project"), len("Branch"), len("Git"), len("Stack"), len("TODOs"), len("Issues"), len("Ideas")]
+        widths = [len("Name"), len("Project"), len("Branch"), len("Git"), len("Stack"), len(TODO_COLUMN_HEADER), len(ISSUE_COLUMN_HEADER), len("Health")]
+        elastic_indices = [0, 1, 2, 4]  # Name, Project, Branch, Stack
+        fixed_indices = [3, 5, 6, 7]    # Git, #todo, #issue, Health
     else:
-        widths = [len("Project"), len("Branch"), len("Git"), len("Stack"), len("TODOs"), len("Issues"), len("Ideas")]
-    
+        widths = [len("Project"), len("Branch"), len("Git"), len("Stack"), len(TODO_COLUMN_HEADER), len(ISSUE_COLUMN_HEADER), len("Health")]
+        elastic_indices = [0, 1, 3]     # Project, Branch, Stack
+        fixed_indices = [2, 4, 5, 6]    # Git, #todo, #issue, Health
+
     for project in projects:
         col_idx = 0
-        
+
         if show_name:
             # Project name - cap at configured length
             project_name = project['name']
             widths[col_idx] = max(widths[col_idx], min(len(project_name), config.max_project_name_length))
             col_idx += 1
-        
+
         # Folder name - cap at configured length
         folder_name = project['folder']
         widths[col_idx] = max(widths[col_idx], min(len(folder_name), config.max_folder_name_length))
         col_idx += 1
-        
+
         # Branch
         branch_text = project['branch'] or ""
         widths[col_idx] = max(widths[col_idx], len(branch_text))
         col_idx += 1
-        
+
         # Git status - keep it minimal (4 characters should be enough)
         status_text = project['git_status'] or ""
         widths[col_idx] = max(widths[col_idx], min(len(status_text), 4))
         col_idx += 1
-        
+
         # Technologies
         tech_text = ', '.join(project['technologies']) if project['technologies'] else ""
         widths[col_idx] = max(widths[col_idx], len(tech_text))
         col_idx += 1
-        
-        # TODOs - show enhanced format if available
-        if 'todo_metrics' in project and project['todo_metrics']:
-            todo_metrics = project['todo_metrics']
-            todo_text = f"{todo_metrics['total_items']}"
-            if todo_metrics['inline'] and sum(todo_metrics['inline'].values()) > 0:
-                inline_total = sum(todo_metrics['inline'].values())
-                todo_text += f"+{inline_total}"
-        else:
-            todo_text = str(project['todo_lines'])
-        widths[col_idx] = max(widths[col_idx], len(todo_text))
+
+        # #todo, #issue, and Health
+        widths[col_idx] = max(widths[col_idx], len(format_todo_text(project)))
         col_idx += 1
-        
-        # Issues - show enhanced format if available
-        if 'issue_metrics' in project and project['issue_metrics']:
-            issue_metrics = project['issue_metrics']
-            issue_text = f"{issue_metrics['items']['total']}"
-            if issue_metrics['items']['open'] > 0:
-                issue_text += f"({issue_metrics['items']['open']})"
-        else:
-            issue_text = str(project['issue_lines'])
-        widths[col_idx] = max(widths[col_idx], len(issue_text))
+        widths[col_idx] = max(widths[col_idx], len(format_issue_text(project)))
         col_idx += 1
-        
-        # Ideas - show enhanced format if available
-        if 'ideas_metrics' in project and project['ideas_metrics']:
-            ideas_metrics = project['ideas_metrics']
-            ideas_text = f"{ideas_metrics['items']['total']}"
-            if ideas_metrics['items']['open'] > 0:
-                ideas_text += f"({ideas_metrics['items']['open']})"
-        else:
-            ideas_text = str(project['ideas_lines'])
-        widths[col_idx] = max(widths[col_idx], len(ideas_text))
-    
+        widths[col_idx] = max(widths[col_idx], len(format_health_text(project)))
+
     # Enforce maximum widths
     if show_name:
         widths[0] = min(widths[0], config.max_project_name_length)
         widths[1] = min(widths[1], config.max_folder_name_length)
     else:
         widths[0] = min(widths[0], config.max_folder_name_length)
-    
+
     # Calculate table overhead (borders and padding)
     table_overhead = len(widths) * 3 + 1  # │ col │ col │ etc
     available_width = terminal_width - table_overhead
-    
-    # If table would be too wide, proportionally reduce column widths
+
     total_width = sum(widths)
-    if total_width > available_width:
-        ratio = available_width / total_width
-        widths = [max(config.min_column_width, int(w * ratio)) for w in widths]
-        # Re-enforce maximums after proportional reduction
-        if show_name:
-            widths[0] = min(widths[0], config.max_project_name_length)
-            widths[1] = min(widths[1], config.max_folder_name_length)
-        else:
-            widths[0] = min(widths[0], config.max_folder_name_length)
-    
+    if total_width <= available_width:
+        return widths
+
+    # Table's too wide. Fixed columns (short, bounded counts) keep their
+    # natural width; elastic columns (free text) absorb the shrink.
+    fixed_total = sum(widths[i] for i in fixed_indices)
+    elastic_natural = [widths[i] for i in elastic_indices]
+    remaining_for_elastic = available_width - fixed_total
+
+    if remaining_for_elastic < config.min_column_width * len(elastic_indices):
+        # Even fixed columns plus minimum-width elastic columns don't fit.
+        return None
+
+    fitted_elastic = _fit_widths_to_budget(elastic_natural, remaining_for_elastic, config.min_column_width)
+    for offset, idx in enumerate(elastic_indices):
+        widths[idx] = fitted_elastic[offset]
+
     return widths
 
 def format_table_row(project, widths, show_name=False):
@@ -1121,54 +1462,26 @@ def format_table_row(project, widths, show_name=False):
     columns.append(f" {tech_text:<{widths[col_idx]}} ")
     col_idx += 1
     
-    # TODOs - show enhanced format if available
-    if 'todo_metrics' in project and project['todo_metrics']:
-        todo_metrics = project['todo_metrics']
-        todo_text = f""
-        if todo_metrics['inline'] and sum(todo_metrics['inline'].values()) > 0:
-            inline_total = sum(todo_metrics['inline'].values())
-            todo_text += f"{inline_total}"
-        else:
-            todo_text += f"0"
-        todo_text += f"/{todo_metrics['total_items']}"
-    else:
-        todo_text = str(project['todo_lines'])
+    # #todo
+    todo_text = format_todo_text(project)
     if len(todo_text) > widths[col_idx]:
         todo_text = todo_text[:widths[col_idx]-1] + "…"
     columns.append(f" {todo_text:<{widths[col_idx]}} ")
     col_idx += 1
-    
-    # Issues - show enhanced format if available
-    if 'issue_metrics' in project and project['issue_metrics']:
-        issue_metrics = project['issue_metrics']
-        issue_text = f""
-        if issue_metrics['items']['open'] > 0:
-            issue_text += f"{issue_metrics['items']['open']}"
-        else:
-            issue_text += f"0"
-        issue_text += f"/{issue_metrics['items']['total']}"
-    else:
-        issue_text = str(project['issue_lines'])
+
+    # #issue
+    issue_text = format_issue_text(project)
     if len(issue_text) > widths[col_idx]:
         issue_text = issue_text[:widths[col_idx]-1] + "…"
     columns.append(f" {issue_text:<{widths[col_idx]}} ")
     col_idx += 1
-    
-    # Ideas - show enhanced format if available
-    if 'ideas_metrics' in project and project['ideas_metrics']:
-        ideas_metrics = project['ideas_metrics']
-        ideas_text = f""
-        if ideas_metrics['items']['open'] > 0:
-            ideas_text += f"{ideas_metrics['items']['open']}"
-        else:
-            ideas_text += f"0"
-        ideas_text += f"/{ideas_metrics['items']['total']}"
-    else:
-        ideas_text = str(project['ideas_lines'])
-    if len(ideas_text) > widths[col_idx]:
-        ideas_text = ideas_text[:widths[col_idx]-1] + "…"
-    columns.append(f" {ideas_text:<{widths[col_idx]}} ")
-    
+
+    # Health
+    health_text = format_health_text(project)
+    if len(health_text) > widths[col_idx]:
+        health_text = health_text[:widths[col_idx]-1] + "…"
+    columns.append(f" {health_text:<{widths[col_idx]}} ")
+
     return "│" + "│".join(columns) + "│"
 
 def format_table_separator(widths, top=False, bottom=False):
@@ -1189,33 +1502,69 @@ def format_table_separator(widths, top=False, bottom=False):
 def format_table_header(widths, show_name=False):
     """Format the table header row."""
     if show_name:
-        headers = ["Name", "Project", "Branch", "Git", "Stack", "TODOs", "Issues", "Ideas"]
+        headers = ["Name", "Project", "Branch", "Git", "Stack", TODO_COLUMN_HEADER, ISSUE_COLUMN_HEADER, "Health"]
     else:
-        headers = ["Project", "Branch", "Git", "Stack", "TODOs", "Issues", "Ideas"]
+        headers = ["Project", "Branch", "Git", "Stack", TODO_COLUMN_HEADER, ISSUE_COLUMN_HEADER, "Health"]
     formatted_headers = [f" {header:<{width}} " for header, width in zip(headers, widths)]
     return "│" + "│".join(formatted_headers) + "│"
+
+def format_vertical_project(project: Dict, show_name: bool = False) -> str:
+    """Format a single project as a multi-line block, for terminals too
+    narrow to fit even a minimum-width table."""
+    lines = []
+
+    title = project['folder']
+    if show_name and project['name'] and project['name'] != project['folder']:
+        title = f"{project['name']} ({project['folder']})"
+
+    branch = project['branch'] or '-'
+    status = project['git_status'] or '✓'
+    lines.append(f"{title}  [{branch}] {status}")
+
+    tech = ', '.join(project['technologies']) if project['technologies'] else '-'
+    lines.append(f"  Stack:  {tech}")
+    lines.append(f"  TODOs: {format_todo_text(project)}   Issues: {format_issue_text(project)}   Ideas: {format_ideas_text(project)}")
+    lines.append(f"  Health: {format_health_text(project)}/100")
+
+    if project.get('repo_url'):
+        lines.append(f"  Repo:   {project['repo_url']}")
+
+    return '\n'.join(lines)
+
+def format_vertical_output(projects: List[Dict], show_name: bool = False) -> str:
+    """Format all projects as stacked blocks instead of a table.
+
+    Used when the terminal is too narrow to fit a table at readable column
+    widths (see calculate_column_widths returning None).
+    """
+    blocks = [format_vertical_project(project, show_name) for project in projects]
+    return '\n\n'.join(blocks)
 
 def format_debug_info(projects):
     """Format debug information for verbose output."""
     output = []
     
     for project in projects:
-        debug_data = project.get('debug')
-        if not debug_data:
-            continue
-            
-        has_debug_info = (
-            debug_data.get('technologies') or
-            debug_data.get('todos') or
-            debug_data.get('issues') or
-            debug_data.get('ideas')
-        )
-        
-        if not has_debug_info:
-            continue
-            
+        debug_data = project.get('debug') or {}
+
         output.append(f"\n## Debug Information for {project['name']} ({project['folder']})")
-        
+
+        # Health score breakdown (always available, unlike the sections
+        # below which only appear when there's something to report)
+        health = project.get('health_metrics')
+        if health:
+            output.append(f"### Health Score: {health['score']}/100")
+            for signal, weight in health['signal_weights'].items():
+                label = HEALTH_SIGNAL_LABELS.get(signal, signal)
+                earned = health['signal_points'][signal]
+                mark = '✓' if earned > 0 else '✗'
+                output.append(f"  {mark} {label} ({earned}/{weight} pts)")
+            if health['stagnant']:
+                output.append(
+                    f"  ⚠ Stagnant: open TODOs/issues with no commit in "
+                    f"{config.health_stagnant_days}+ days (-{health['stagnation_penalty']} pts)"
+                )
+
         # Technology sources
         if debug_data.get('technologies'):
             output.append("### Technology Detection Sources:")
@@ -1297,9 +1646,9 @@ def format_csv(projects: List[Dict[str, Union[str, int, float, Path, List[str], 
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow([
-        'folder', 'name', 'branch', 'git_status', 'technologies',
+        'folder', 'name', 'branch', 'git_status', 'repo_url', 'technologies',
         'todo_inline', 'todo_total', 'issue_open', 'issue_total',
-        'ideas_open', 'ideas_total', 'importance_score', 'path'
+        'ideas_open', 'ideas_total', 'importance_score', 'health_score', 'path'
     ])
 
     for project in projects:
@@ -1323,6 +1672,7 @@ def format_csv(projects: List[Dict[str, Union[str, int, float, Path, List[str], 
             project['name'],
             project['branch'] or '',
             project['git_status'] or '',
+            project.get('repo_url') or '',
             '; '.join(project['technologies']) if project['technologies'] else '',
             todo_inline,
             todo_total,
@@ -1331,6 +1681,7 @@ def format_csv(projects: List[Dict[str, Union[str, int, float, Path, List[str], 
             ideas_open,
             ideas_total,
             project['importance_score'],
+            project.get('health_score', ''),
             str(project['path']),
         ])
 
@@ -1432,20 +1783,23 @@ def main():
         print(format_csv(projects), end='')
     else:
         print()
-        
-        # Calculate column widths
+
+        # Calculate column widths (None means the terminal is too narrow
+        # for a readable table even at minimum column widths)
         widths = calculate_column_widths(projects, show_name)
-        
-        # Print table
-        print(format_table_separator(widths, top=True))
-        print(format_table_header(widths, show_name))
-        print(format_table_separator(widths))
-        
-        for project in projects:
-            print(format_table_row(project, widths, show_name))
-        
-        print(format_table_separator(widths, bottom=True))
-        
+
+        if widths is None:
+            print(format_vertical_output(projects, show_name))
+        else:
+            print(format_table_separator(widths, top=True))
+            print(format_table_header(widths, show_name))
+            print(format_table_separator(widths))
+
+            for project in projects:
+                print(format_table_row(project, widths, show_name))
+
+            print(format_table_separator(widths, bottom=True))
+
         # Show debug information if verbose mode is enabled
         if args.verbose:
             debug_output = format_debug_info(projects)

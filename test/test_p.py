@@ -4,6 +4,8 @@ import unittest
 import tempfile
 import shutil
 import io
+import subprocess
+import time
 from pathlib import Path
 import sys
 import os
@@ -42,7 +44,57 @@ class TestProjectScanner(unittest.TestCase):
         # Test non-git directory
         branch = p_module.get_git_branch(self.test_path)
         self.assertIsNone(branch)
-    
+
+    def test_get_git_remote_url_no_remote(self):
+        """Test remote URL lookup on a directory with no git remote."""
+        url = p_module.get_git_remote_url(self.test_path)
+        self.assertIsNone(url)
+
+    def test_normalize_repo_url_https(self):
+        """Test that plain https remotes are passed through with .git stripped."""
+        self.assertEqual(
+            p_module.normalize_repo_url("https://github.com/user/repo.git"),
+            "https://github.com/user/repo"
+        )
+
+    def test_normalize_repo_url_scp_syntax(self):
+        """Test that scp-like git@host:owner/repo remotes convert to browsable URLs."""
+        self.assertEqual(
+            p_module.normalize_repo_url("git@github.com:user/repo.git"),
+            "https://github.com/user/repo"
+        )
+
+    def test_normalize_repo_url_ssh_scheme(self):
+        """Test that ssh://git@host/owner/repo remotes convert to browsable URLs."""
+        self.assertEqual(
+            p_module.normalize_repo_url("ssh://git@github.com/user/repo.git"),
+            "https://github.com/user/repo"
+        )
+
+    def test_calculate_recency_score_recent(self):
+        """Test that a just-modified project gets the max recency score."""
+        import time
+        score = p_module.calculate_recency_score(time.time())
+        self.assertEqual(score, p_module.config.recency_score_max)
+
+    def test_calculate_recency_score_stale(self):
+        """Test that a project untouched beyond the decay window scores 0."""
+        import time
+        stale_time = time.time() - (p_module.config.recency_score_days + 1) * 86400
+        score = p_module.calculate_recency_score(stale_time)
+        self.assertEqual(score, 0)
+
+    def test_calculate_recency_score_none(self):
+        """Test that a missing mod_time scores 0 rather than raising."""
+        self.assertEqual(p_module.calculate_recency_score(None), 0)
+
+    def test_importance_score_recency_without_tracked_items(self):
+        """Test that a recently modified project with no TODOs/issues/ideas still
+        gets a non-zero importance score, driven by recency alone."""
+        (self.test_path / "README.md").write_text("# Untracked Project")
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        self.assertGreater(project['importance_score'], 0)
+
     def test_extract_project_name_from_readme(self):
         """Test extracting project name from README.md."""
         readme_path = self.test_path / "README.md"
@@ -535,7 +587,7 @@ def main():
         csv_output = p_module.format_csv([project])
 
         rows = list(p_module.csv.reader(io.StringIO(csv_output)))
-        self.assertEqual(rows[0][:5], ['folder', 'name', 'branch', 'git_status', 'technologies'])
+        self.assertEqual(rows[0][:6], ['folder', 'name', 'branch', 'git_status', 'repo_url', 'technologies'])
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1][0], self.test_path.name)
 
@@ -564,6 +616,224 @@ def main():
         debug_output = p_module.format_debug_info([project])
         self.assertIn("Ideas Sources:", debug_output)
         self.assertIn("IDEAS.md", debug_output)
+
+    def _build_wide_project(self):
+        """Build a project with a long tech stack and several tracked items,
+        the kind of content that used to make the table overflow narrow
+        terminals."""
+        (self.test_path / "README.md").write_text("# Space Command")
+        (self.test_path / "package.json").write_text(
+            '{"dependencies": {"react": "1.0.0", "vue": "1.0.0", "typescript": "1.0.0"}}'
+        )
+        (self.test_path / "TODO.md").write_text("\n".join(f"- item {i}" for i in range(20)))
+        (self.test_path / "ISSUES.md").write_text("- open issue\n- [x] closed issue\n")
+        return p_module.get_project_info(self.test_path, scan_root=self.test_path)
+
+    def test_calculate_column_widths_never_overflows_terminal(self):
+        """Regression test: rendered table width must never exceed the
+        terminal width it was sized for, at any width down to the point
+        where the layout switches to the vertical fallback."""
+        project = self._build_wide_project()
+        original_columns = os.environ.get('COLUMNS')
+        try:
+            for terminal_width in [200, 120, 100, 90, 80, 75]:
+                os.environ['COLUMNS'] = str(terminal_width)
+                widths = p_module.calculate_column_widths([project], show_name=False)
+                self.assertIsNotNone(widths, f"expected a table to fit at {terminal_width} columns")
+                rendered_width = sum(widths) + len(widths) * 3 + 1
+                self.assertLessEqual(
+                    rendered_width, terminal_width,
+                    f"table rendered at {rendered_width} chars, wider than the {terminal_width}-column terminal"
+                )
+        finally:
+            if original_columns is None:
+                os.environ.pop('COLUMNS', None)
+            else:
+                os.environ['COLUMNS'] = original_columns
+
+    def test_calculate_column_widths_falls_back_below_minimum(self):
+        """Test that a terminal too narrow for even minimum-width columns
+        returns None instead of an overflowing table."""
+        project = self._build_wide_project()
+        original_columns = os.environ.get('COLUMNS')
+        try:
+            os.environ['COLUMNS'] = '30'
+            widths = p_module.calculate_column_widths([project], show_name=False)
+            self.assertIsNone(widths)
+        finally:
+            if original_columns is None:
+                os.environ.pop('COLUMNS', None)
+            else:
+                os.environ['COLUMNS'] = original_columns
+
+    def test_format_vertical_output(self):
+        """Test the narrow-terminal fallback layout includes key project info."""
+        project = self._build_wide_project()
+        output = p_module.format_vertical_output([project], show_name=False)
+        self.assertIn(self.test_path.name, output)
+        self.assertIn("Stack:", output)
+        self.assertIn("TODOs:", output)
+        self.assertIn("Health:", output)
+
+    def test_format_health_text(self):
+        """Test the Health column renders the health score, or '-' if absent."""
+        project = self._build_wide_project()
+        self.assertEqual(p_module.format_health_text(project), str(project['health_metrics']['score']))
+        self.assertEqual(p_module.format_health_text({}), '-')
+
+    def test_table_header_has_hashtag_todo_issue_and_health_columns(self):
+        """Test the default table header uses '#todo'/'#issue'/'Health' as
+        separate columns, with no Ideas column and no old TODOs/Issues labels."""
+        project = self._build_wide_project()
+        widths = p_module.calculate_column_widths([project], show_name=False)
+        header = p_module.format_table_header(widths, show_name=False)
+        self.assertIn("#todo", header)
+        self.assertIn("#issue", header)
+        self.assertIn("Health", header)
+        self.assertNotIn("TODOs", header)
+        self.assertNotIn("Issues", header)
+        self.assertNotIn("#ideas", header)
+
+    def test_table_row_has_no_ideas_value(self):
+        """Test that the default table row doesn't leak the Ideas count,
+        Ideas stays out of the compact table by design."""
+        project = self._build_wide_project()
+        widths = p_module.calculate_column_widths([project], show_name=False)
+        row = p_module.format_table_row(project, widths, show_name=False)
+        ideas_text = p_module.format_ideas_text(project)
+        # Only a meaningful check if the Ideas value wouldn't coincidentally
+        # collide with a TODO/Issue/Health value already in the row.
+        if ideas_text not in (p_module.format_todo_text(project), p_module.format_issue_text(project), p_module.format_health_text(project)):
+            self.assertNotIn(f" {ideas_text} ", row)
+
+    def test_format_metric_text_helpers_match_table_row(self):
+        """Test that the shared metric formatters produce what format_table_row expects."""
+        project = self._build_wide_project()
+        self.assertEqual(p_module.format_todo_text(project), f"0/{project['todo_metrics']['total_items']}")
+        self.assertEqual(p_module.format_issue_text(project), "1/2")
+
+    def _git_commit_all(self, path, message="commit", commit_date=None):
+        """Init a git repo (if needed) and commit everything currently in
+        path, optionally backdated via commit_date (e.g. '@1610000000 +0000')
+        for testing recency/stagnation logic."""
+        env = os.environ.copy()
+        env['GIT_AUTHOR_NAME'] = 'Test'
+        env['GIT_AUTHOR_EMAIL'] = 'test@example.com'
+        env['GIT_COMMITTER_NAME'] = 'Test'
+        env['GIT_COMMITTER_EMAIL'] = 'test@example.com'
+        if commit_date:
+            env['GIT_AUTHOR_DATE'] = commit_date
+            env['GIT_COMMITTER_DATE'] = commit_date
+
+        subprocess.run(['git', 'init'], cwd=path, capture_output=True, env=env, check=True)
+        subprocess.run(['git', 'add', '-A'], cwd=path, capture_output=True, env=env, check=True)
+        subprocess.run(['git', 'commit', '-m', message], cwd=path, capture_output=True, env=env, check=True)
+
+    def test_has_tests_via_test_directory(self):
+        """Test detection via a tests/ directory with code files."""
+        tests_dir = self.test_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_main.py").write_text("def test_x(): pass")
+        self.assertTrue(p_module._has_tests(self.test_path))
+
+    def test_has_tests_via_pytest_ini(self):
+        """Test detection via a pytest.ini marker with no tests/ directory."""
+        (self.test_path / "pytest.ini").write_text("[pytest]\n")
+        self.assertTrue(p_module._has_tests(self.test_path))
+
+    def test_has_tests_false_when_absent(self):
+        """Test that a project with no test signal returns False."""
+        (self.test_path / "main.py").write_text("print('hi')")
+        self.assertFalse(p_module._has_tests(self.test_path))
+
+    def test_has_ci_config_github_actions(self):
+        """Test CI detection via .github/workflows/*.yml."""
+        workflows_dir = self.test_path / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        (workflows_dir / "ci.yml").write_text("name: CI\n")
+        self.assertTrue(p_module._has_ci_config(self.test_path))
+
+    def test_has_ci_config_false_when_absent(self):
+        """Test that a project with no CI config returns False."""
+        self.assertFalse(p_module._has_ci_config(self.test_path))
+
+    def test_has_license(self):
+        """Test license detection in the project root."""
+        self.assertFalse(p_module._has_license(self.test_path))
+        (self.test_path / "LICENSE").write_text("MIT")
+        self.assertTrue(p_module._has_license(self.test_path))
+
+    def test_has_real_readme_stub_vs_real(self):
+        """Test that a title-only README doesn't count, but a real one does."""
+        readme_path = self.test_path / "README.md"
+        readme_path.write_text("# Just a Title")
+        self.assertFalse(p_module._has_real_readme(self.test_path))
+
+        readme_path.write_text("# Real Project\n\nThis does something.\n\nAnd more here.\n\nOne more line.\n")
+        self.assertTrue(p_module._has_real_readme(self.test_path))
+
+    def test_get_git_last_commit_time_no_git(self):
+        """Test that a non-git directory returns None, not an error."""
+        self.assertIsNone(p_module.get_git_last_commit_time(self.test_path))
+
+    def test_get_git_last_commit_time_with_commit(self):
+        """Test that a real commit's timestamp comes back close to now."""
+        (self.test_path / "README.md").write_text("# Repo")
+        self._git_commit_all(self.test_path)
+        last_commit_time = p_module.get_git_last_commit_time(self.test_path)
+        self.assertIsNotNone(last_commit_time)
+        self.assertLess(abs(time.time() - last_commit_time), 60)
+
+    def test_calculate_health_score_all_signals_present(self):
+        """Test a fully-healthy project scores at (or near) the max."""
+        (self.test_path / "README.md").write_text("# Healthy Project\n\nDetails.\n\nMore details.\n\nEven more.\n")
+        (self.test_path / "LICENSE").write_text("MIT")
+        tests_dir = self.test_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "test_main.py").write_text("def test_x(): pass")
+        workflows_dir = self.test_path / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        (workflows_dir / "ci.yml").write_text("name: CI\n")
+        self._git_commit_all(self.test_path)
+
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        # No real remote configured (git init doesn't add one), so remote
+        # signal is the one expected gap.
+        self.assertEqual(project['health_metrics']['signal_hits']['tests'], True)
+        self.assertEqual(project['health_metrics']['signal_hits']['ci'], True)
+        self.assertEqual(project['health_metrics']['signal_hits']['license'], True)
+        self.assertEqual(project['health_metrics']['signal_hits']['readme'], True)
+        self.assertEqual(project['health_metrics']['signal_hits']['remote'], False)
+        self.assertGreaterEqual(project['health_score'], 90)
+        self.assertEqual(project['health_score'], project['health_metrics']['score'])
+
+    def test_calculate_health_score_no_signals(self):
+        """Test a project with no health signals scores 0."""
+        (self.test_path / "main.py").write_text("print('hi')")
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        self.assertEqual(project['health_score'], 0)
+
+    def test_calculate_health_score_stagnation_penalty(self):
+        """Test that open tracked work plus an old commit triggers the
+        stagnation penalty, not just a lower recency score."""
+        (self.test_path / "TODO.md").write_text("- unresolved item\n")
+        old_date = "@" + str(int(time.time()) - (p_module.config.health_stagnant_days + 10) * 86400) + " +0000"
+        self._git_commit_all(self.test_path, commit_date=old_date)
+
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        self.assertTrue(project['health_metrics']['stagnant'])
+        self.assertGreater(project['health_metrics']['stagnation_penalty'], 0)
+
+    def test_calculate_health_score_no_penalty_without_open_work(self):
+        """Test that an old, quiet-but-clean project isn't penalized for
+        stagnation just because it hasn't been touched recently."""
+        (self.test_path / "README.md").write_text("# Quiet Project\n\nDone.\n\nNothing pending.\n")
+        old_date = "@" + str(int(time.time()) - (p_module.config.health_stagnant_days + 10) * 86400) + " +0000"
+        self._git_commit_all(self.test_path, commit_date=old_date)
+
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        self.assertFalse(project['health_metrics']['stagnant'])
+        self.assertEqual(project['health_metrics']['stagnation_penalty'], 0)
 
 if __name__ == '__main__':
     unittest.main()

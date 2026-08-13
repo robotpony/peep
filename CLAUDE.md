@@ -14,14 +14,15 @@ This is "p" (peep) - a sophisticated command-line tool for analyzing and summari
 
 ### Design
 
-`p` is a comprehensive Python script (version 1.1.0) for analyzing software projects with the following capabilities:
+`p` is a comprehensive Python script (version 1.5.0) for analyzing software projects with the following capabilities:
 
 - **Recursive Directory Scanning**: Configurable depth limits and smart exclusion of common build/cache directories
 - **Project Detection**: Identifies projects via README files, package manifests, git repositories, and code patterns
 - **Technology Recognition**: Auto-detects 20+ technologies including Python, JavaScript, Rust, Go, Docker, and frameworks
-- **Git Integration**: Shows branch names, commit status, and sync state with remote repositories
+- **Git Integration**: Shows branch names, commit status, sync state, and a browsable remote URL for each repository
 - **Enhanced TODO/Issue Tracking**: Structured parsing of markdown files plus inline code comment scanning
-- **Importance Scoring**: Intelligent prioritization based on open issues, git changes, and pending TODOs
+- **Importance Scoring**: Intelligent prioritization based on open issues, git changes, pending TODOs, and recency
+- **Health Scoring**: Separate 0-100 maintainability score (tests, CI, license, docs, remote, recent activity, stagnation penalty), shown in the default table's Health column, plus JSON/CSV/`-V`; see HEALTH.md
 - **Multiple Output Formats**: Rich terminal tables, JSON, or CSV for programmatic use
 - **Configuration Support**: TOML-based configuration with user and project-specific overrides
 
@@ -58,10 +59,10 @@ python p [directory] [options]
 
 - **Smart Project Detection**: Automatically identifies projects via README files, package manifests, git repos, and code patterns
 - **Technology Auto-Detection**: Recognizes 20+ technologies and frameworks from project files and dependencies
-- **Advanced Git Integration**: Shows branch names, status indicators (✓ M A D ? U ↑ ↓ ↕), and sync state
+- **Advanced Git Integration**: Shows branch names, status indicators (✓ M A D ? U ↑ ↓ ↕), sync state, and the origin remote normalized to a browsable URL
 - **Enhanced TODO/Issue Tracking**: Structured markdown parsing plus inline comment scanning with priority scoring
 - **Importance-Based Sorting**: Intelligent ranking by issues, git changes, TODOs, and project activity
-- **Flexible Display Options**: Compact view by default, optional name column, Unicode table formatting with responsive column sizing
+- **Flexible Display Options**: Compact view by default (`#todo` and `#issue` as separate columns plus a Health column; Ideas isn't shown in the compact table), optional name column, Unicode table formatting with responsive column sizing (long-text columns absorb the shrink first; a stacked layout replaces the table if the terminal is too narrow for one)
 - **JSON Export**: Machine-readable output for integration with other tools
 - **TOML Configuration**: User and project-specific configuration files for customization
 - **Verbose Debug Mode**: Detailed source information for technology detection and metrics
