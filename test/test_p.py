@@ -633,7 +633,7 @@ def main():
         csv_output = p_module.format_csv([project])
 
         rows = list(p_module.csv.reader(io.StringIO(csv_output)))
-        self.assertEqual(rows[0][:6], ['folder', 'name', 'branch', 'git_status', 'repo_url', 'technologies'])
+        self.assertEqual(rows[0][:7], ['folder', 'name', 'branch', 'git_status', 'repo_url', 'duplicate_of', 'technologies'])
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[1][0], self.test_path.name)
 
@@ -930,6 +930,148 @@ def main():
 
         block = p_module.format_vertical_project(project, show_name=False)
         self.assertNotIn('✓', block)
+
+    def _make_repo_with_remote(self, path, remote_url, message="commit"):
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "README.md").write_text(f"# {path.name}")
+        self._git_commit_all(path, message=message)
+        subprocess.run(['git', 'remote', 'add', 'origin', remote_url], cwd=path, check=True)
+
+    def test_mark_duplicate_projects_flags_shared_remote(self):
+        """Two projects with the same origin remote are both flagged, and
+        each points at the other's path."""
+        first = self.test_path / "first"
+        second = self.test_path / "second"
+        self._make_repo_with_remote(first, "git@github.com:acme/widgets.git")
+        self._make_repo_with_remote(second, "https://github.com/acme/widgets.git")
+
+        projects = [
+            p_module.get_project_info(first, scan_root=self.test_path),
+            p_module.get_project_info(second, scan_root=self.test_path),
+        ]
+        p_module.mark_duplicate_projects(projects)
+
+        self.assertTrue(projects[0]['is_duplicate'])
+        self.assertTrue(projects[1]['is_duplicate'])
+        self.assertEqual(projects[0]['duplicate_paths'], [str(second)])
+        self.assertEqual(projects[1]['duplicate_paths'], [str(first)])
+
+    def test_mark_duplicate_projects_ignores_unique_remotes(self):
+        """A project whose remote isn't shared with anything else in the
+        scan isn't flagged."""
+        first = self.test_path / "first"
+        second = self.test_path / "second"
+        self._make_repo_with_remote(first, "git@github.com:acme/widgets.git")
+        self._make_repo_with_remote(second, "git@github.com:acme/gadgets.git")
+
+        projects = [
+            p_module.get_project_info(first, scan_root=self.test_path),
+            p_module.get_project_info(second, scan_root=self.test_path),
+        ]
+        p_module.mark_duplicate_projects(projects)
+
+        self.assertFalse(projects[0]['is_duplicate'])
+        self.assertFalse(projects[1]['is_duplicate'])
+        self.assertEqual(projects[0]['duplicate_paths'], [])
+
+    def test_mark_duplicate_projects_ignores_no_remote(self):
+        """Projects with no git remote at all (or no git repo) are never
+        flagged, even against each other."""
+        first = self.test_path / "first"
+        first.mkdir()
+        (first / "main.py").write_text("print('hi')")
+
+        projects = [p_module.get_project_info(first, scan_root=self.test_path)]
+        p_module.mark_duplicate_projects(projects)
+
+        self.assertFalse(projects[0]['is_duplicate'])
+
+    def test_is_linked_worktree_true_for_worktree(self):
+        """A directory created by `git worktree add` is detected as a linked
+        worktree, not a standalone clone."""
+        main_repo = self.test_path / "main-repo"
+        self._make_repo_with_remote(main_repo, "git@github.com:acme/widgets.git")
+
+        worktree_path = self.test_path / "main-repo-wt"
+        subprocess.run(
+            ['git', 'worktree', 'add', '-b', 'wt-branch', str(worktree_path)],
+            cwd=main_repo, capture_output=True, check=True,
+        )
+
+        self.assertTrue(p_module.is_linked_worktree(worktree_path))
+        self.assertFalse(p_module.is_linked_worktree(main_repo))
+
+    def test_mark_duplicate_projects_excludes_linked_worktrees(self):
+        """A linked worktree sharing its main repo's remote isn't flagged as
+        a duplicate clone; multiple worktrees off one remote is intentional."""
+        main_repo = self.test_path / "main-repo"
+        self._make_repo_with_remote(main_repo, "git@github.com:acme/widgets.git")
+
+        worktree_path = self.test_path / "main-repo-wt"
+        subprocess.run(
+            ['git', 'worktree', 'add', '-b', 'wt-branch', str(worktree_path)],
+            cwd=main_repo, capture_output=True, check=True,
+        )
+
+        projects = [
+            p_module.get_project_info(main_repo, scan_root=self.test_path),
+            p_module.get_project_info(worktree_path, scan_root=self.test_path),
+        ]
+        p_module.mark_duplicate_projects(projects)
+
+        self.assertFalse(projects[0]['is_duplicate'])
+        self.assertFalse(projects[1]['is_duplicate'])
+
+    def test_format_git_status_text_prefixes_duplicate_marker(self):
+        """The Git column text gets DUPLICATE_MARKER prepended, not
+        appended, so it survives the column's leftmost-preserving
+        truncation."""
+        clean_dup = {'git_status': '', 'is_duplicate': True}
+        dirty_dup = {'git_status': 'M', 'is_duplicate': True}
+        not_dup = {'git_status': 'M', 'is_duplicate': False}
+
+        self.assertEqual(p_module.format_git_status_text(clean_dup), p_module.DUPLICATE_MARKER)
+        self.assertEqual(p_module.format_git_status_text(dirty_dup), p_module.DUPLICATE_MARKER + 'M')
+        self.assertEqual(p_module.format_git_status_text(not_dup), 'M')
+
+    def test_format_vertical_project_shows_duplicate_marker_and_paths(self):
+        """The stacked layout shows the duplicate marker on the status line
+        and a 'Dup of' line listing the other path(s)."""
+        first = self.test_path / "first"
+        second = self.test_path / "second"
+        self._make_repo_with_remote(first, "git@github.com:acme/widgets.git")
+        self._make_repo_with_remote(second, "git@github.com:acme/widgets.git")
+
+        projects = [
+            p_module.get_project_info(first, scan_root=self.test_path),
+            p_module.get_project_info(second, scan_root=self.test_path),
+        ]
+        p_module.mark_duplicate_projects(projects)
+
+        block = p_module.format_vertical_project(projects[0], show_name=False)
+        self.assertIn(p_module.DUPLICATE_MARKER, block)
+        self.assertIn(f"Dup of: {second}", block)
+
+    def test_format_csv_includes_duplicate_of_column(self):
+        """CSV rows list the other duplicate's path in duplicate_of, blank
+        when the project isn't a duplicate."""
+        first = self.test_path / "first"
+        second = self.test_path / "second"
+        self._make_repo_with_remote(first, "git@github.com:acme/widgets.git")
+        self._make_repo_with_remote(second, "git@github.com:acme/widgets.git")
+
+        projects = [
+            p_module.get_project_info(first, scan_root=self.test_path),
+            p_module.get_project_info(second, scan_root=self.test_path),
+        ]
+        p_module.mark_duplicate_projects(projects)
+
+        csv_output = p_module.format_csv(projects)
+        rows = list(p_module.csv.reader(io.StringIO(csv_output)))
+        header = rows[0]
+        dup_col = header.index('duplicate_of')
+        self.assertEqual(rows[1][dup_col], str(second))
+        self.assertEqual(rows[2][dup_col], str(first))
 
 if __name__ == '__main__':
     unittest.main()

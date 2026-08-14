@@ -36,6 +36,7 @@ the question, "where are these projects at," more or less.
 - **Flexible Display**: Compact view by default, optional name column for additional project information, table adapts to terminal width and drops to a stacked layout when even a minimum-width table won't fit
 - **Configurable**: Extensive configuration support via TOML files
 - **Multiple Output Formats**: Table (default), JSON, or CSV for programmatic use
+- **HTML Preview**: `--preview` generates a sortable, filterable HTML page with tooltips and opens it in a browser (see [HTML Preview](#html-preview))
 - **Deep Scanning**: Recursively scans subdirectories with configurable depth limits
 - **Filtering**: Skip unwanted directories like node_modules, .git, __pycache__
 
@@ -74,6 +75,9 @@ the question, "where are these projects at," more or less.
 
 # Disable progress indicators
 ./p --no-progress
+
+# Generate an HTML preview and open it in a browser
+./p --preview /path/to/projects
 ```
 
 
@@ -131,7 +135,7 @@ ideas_extensions = [".md", ".txt", ""]
 
 ### CSV Output
 
-`--csv` writes one row per project with these columns: `folder`, `name`, `branch`, `git_status`, `repo_url`, `technologies` (semicolon-separated), `todo_inline`, `todo_total`, `issue_open`, `issue_total`, `ideas_open`, `ideas_total`, `importance_score`, `health_score`, `path`. `repo_url` is the git `origin` remote normalized to a browsable HTTPS link (works for `git@host:owner/repo.git` and `ssh://` remotes, not just plain `https://`) and is blank for repos with no remote configured. Use `-j`/`--json` instead if you need the full nested metrics (per-file sources, priority counts, labels, or the per-signal health breakdown).
+`--csv` writes one row per project with these columns: `folder`, `name`, `branch`, `git_status`, `repo_url`, `duplicate_of`, `technologies` (semicolon-separated), `todo_inline`, `todo_total`, `issue_open`, `issue_total`, `ideas_open`, `ideas_total`, `importance_score`, `health_score`, `path`. `repo_url` is the git `origin` remote normalized to a browsable HTTPS link (works for `git@host:owner/repo.git` and `ssh://` remotes, not just plain `https://`) and is blank for repos with no remote configured. `duplicate_of` lists the paths (semicolon-separated) of other scanned projects sharing this project's remote, blank when it isn't a duplicate; see [Duplicate Detection](#duplicate-detection). Use `-j`/`--json` instead if you need the full nested metrics (per-file sources, priority counts, labels, or the per-signal health breakdown).
 
 ### Terminal Width Adaptation
 
@@ -158,6 +162,29 @@ peep  [main] M?
 - `↑` Branch ahead of remote
 - `↓` Branch behind remote
 - `↕` Branch diverged from remote
+- `≡` Prefix: duplicate clone of another scanned project (see [Duplicate Detection](#duplicate-detection)), e.g. `≡M`
+
+## Duplicate Detection
+
+`p` flags projects that share a git remote with another project in the same scan, the kind of thing that happens when a repo gets cloned twice under different folder names. Detection is free: it reuses the remote URL already fetched for the Git column, then groups projects by that normalized URL after the scan (no extra `git` calls).
+
+A duplicate's Git column shows `≡` prefixed to its usual status, e.g. `≡M` for a duplicate with uncommitted changes, `≡✓` for a clean one. The prefix is placed first so it survives the column's 4-character truncation on narrow terminals. In the stacked layout (`-j`/`--json`, `--csv`, or a too-narrow terminal), the other paths are shown in full: `Dup of: /path/to/other-clone` or the `duplicate_of` CSV column.
+
+Matching is by exact remote URL (owner/repo), not just repo name, so two unrelated repos that happen to share a name aren't flagged. Linked git worktrees (`git worktree add`) are excluded, since several worktrees off one remote is intentional, not an accidental clone.
+
+## HTML Preview
+
+`./p --preview` writes a self-contained HTML page to `<scanned-folder>/index.html` and opens it in your default browser. It's the same project data as the table, but with room the terminal doesn't have:
+
+- **Sortable columns**: click a column header to re-sort; click again to reverse.
+- **Filter box**: narrows the list by name, folder, or tech stack as you type.
+- **Tooltips**: hover (or focus, via keyboard) a Git/#todo/#issue/Health cell for detail the compact table can't show, full status meanings, TODO/issue priority and label breakdowns, the per-signal health score (same data as `-V`), and links to the repo, README, and project folder.
+- **Duplicate cross-links**: a `dup` tag next to a flagged project's name jumps to and briefly highlights the other clone's row.
+- **Attention tags**: `dup`, `stagnant`, and `low health` (below `PREVIEW_LOW_HEALTH_THRESHOLD`, 40 by default) render as small avocado tags. There's no red/yellow severity colour, the visual style (see below) only has two accents.
+
+The page is one file with no external requests: CSS and JS are inline, the project data is embedded as JSON, and there's no server or build step. The filename is fixed at `index.html` on purpose, so `python -m http.server` in that directory serves it directly. Because of that, `p` refuses to overwrite an `index.html` it didn't generate itself (it checks for a marker comment first), so it won't clobber a real one already in the scanned folder.
+
+Visual style is adapted from [warped-next](https://github.com/robotpony/warped-next)'s Techie direction (`visual-style-next/techie/`): dark chocolate-brown ground, Fira Code, and exactly two accent colours (avocado for interactive/live state, mustard for titles only). The CSS is original to `p`, not read from that project at runtime, so the preview renders correctly even without it checked out; if Fira Code isn't installed locally, it falls back to the system monospace font.
 
 ## Technology Detection
 
@@ -226,8 +253,9 @@ Weights are overridable via a `[health_weights]` table in TOML config; see the E
 ## Options
 
 - `-s, --sort [alpha|modified|created|importance]`: Sort projects
-- `-j, --json`: Output results as JSON (mutually exclusive with `--csv`)
-- `--csv`: Output results as CSV, one row per project (mutually exclusive with `-j`)
+- `-j, --json`: Output results as JSON (mutually exclusive with `--csv`/`--preview`)
+- `--csv`: Output results as CSV, one row per project (mutually exclusive with `-j`/`--preview`)
+- `--preview`: Generate an HTML preview page (`<folder>/index.html`) and open it in a browser (mutually exclusive with `-j`/`--csv`); see [HTML Preview](#html-preview)
 - `-V, --verbose`: Show debug information about sources of TODOs, issues, ideas, and technologies
 - `--show-name`: Include Name column in table output (off by default for compact display)
 - `--no-progress`: Disable progress indicators  
