@@ -41,7 +41,9 @@ Points sum, capped at 100.
 
 ### Stagnation penalty (not yet scored above)
 
-A project with open issues/TODOs but no commits in a long time is a specific failure mode worth calling out separately, not just a low score from the table above: work was identified and then abandoned. Proposed: if `issue_metrics.items.open > 0` or `todo_metrics.total_items > 0`, and no commit in `health_stagnant_days` (default 365), subtract 20 points (floor 0). This is a penalty, not a missing-points case, because "actively neglected known problems" is worse than "quiet because nothing's tracked."
+A project with open issues/TODOs but no commits in a long time is a specific failure mode worth calling out separately, not just a low score from the table above: work was identified and then abandoned. Proposed: if `issue_metrics.items.open > 0` or the project has open TODO work (structured items not checked off, plus inline `TODO`/`FIXME`/`BUG`/`HACK` comments, which have no completion tracking so always count as open), and no commit in `health_stagnant_days` (default 365), subtract 20 points (floor 0). This is a penalty, not a missing-points case, because "actively neglected known problems" is worse than "quiet because nothing's tracked."
+
+**Correction (post-implementation):** the first implementation used `todo_metrics.total_items > 0` as originally specified above, which counts checked-off TODO.md items too, so a project with only completed TODOs and an old commit was wrongly flagged stagnant. Fixed to use open-only counts, as this section now describes.
 
 ### Output
 

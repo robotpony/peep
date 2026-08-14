@@ -6,6 +6,7 @@ import shutil
 import io
 import subprocess
 import time
+from unittest.mock import patch
 from pathlib import Path
 import sys
 import os
@@ -44,6 +45,51 @@ class TestProjectScanner(unittest.TestCase):
         # Test non-git directory
         branch = p_module.get_git_branch(self.test_path)
         self.assertIsNone(branch)
+
+    def test_parse_branch_from_status_line(self):
+        """Test branch-name extraction from real `git status --porcelain
+        --branch` '##' line formats (verified against actual git 2.55 output:
+        plain branch, upstream-tracking, ahead, no-commits-yet, detached)."""
+        parse = p_module._parse_branch_from_status_line
+        self.assertEqual(parse("## main"), "main")
+        self.assertEqual(parse("## main...origin/main"), "main")
+        self.assertEqual(parse("## main...origin/main [ahead 1]"), "main")
+        self.assertEqual(parse("## main...origin/main [ahead 1, behind 2]"), "main")
+        self.assertEqual(parse("## No commits yet on main"), "main")
+        self.assertIsNone(parse("## HEAD (no branch)"))
+
+    def test_get_git_branch_and_status_matches_individual_wrappers(self):
+        """Test that get_git_branch()/get_git_status() return the same
+        values as the combined get_git_branch_and_status() they now wrap."""
+        (self.test_path / "README.md").write_text("# Repo")
+        self._git_commit_all(self.test_path)
+
+        combined_branch, combined_status = p_module.get_git_branch_and_status(self.test_path)
+        self.assertEqual(p_module.get_git_branch(self.test_path), combined_branch)
+        self.assertEqual(p_module.get_git_status(self.test_path), combined_status)
+        self.assertEqual(combined_status, '✓')  # clean, just committed
+
+    def test_get_git_branch_and_status_detached_head_uses_default_branch(self):
+        """Test that a detached HEAD falls back to config.default_git_branch,
+        matching the old git-branch-only call's empty-output fallback."""
+        (self.test_path / "README.md").write_text("# Repo")
+        self._git_commit_all(self.test_path)
+        subprocess.run(['git', 'checkout', '-q', '--detach', 'HEAD'], cwd=self.test_path, check=True)
+
+        branch, _ = p_module.get_git_branch_and_status(self.test_path)
+        self.assertEqual(branch, p_module.config.default_git_branch)
+
+    def test_get_git_branch_and_get_git_status_share_one_subprocess_call(self):
+        """Regression test: calling get_git_branch() then get_git_status() on
+        the same (uncached) path must spawn one git process, not two."""
+        (self.test_path / "README.md").write_text("# Repo")
+        self._git_commit_all(self.test_path)
+
+        real_run = subprocess.run
+        with patch('subprocess.run', wraps=real_run) as mock_run:
+            p_module.get_git_branch(self.test_path)
+            p_module.get_git_status(self.test_path)
+            self.assertEqual(mock_run.call_count, 1)
 
     def test_get_git_remote_url_no_remote(self):
         """Test remote URL lookup on a directory with no git remote."""
@@ -834,6 +880,56 @@ def main():
         project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
         self.assertFalse(project['health_metrics']['stagnant'])
         self.assertEqual(project['health_metrics']['stagnation_penalty'], 0)
+
+    def test_calculate_health_score_no_penalty_for_completed_todos_only(self):
+        """Regression test: a TODO.md with only checked-off items must not
+        count as 'open work' for the stagnation penalty, even with an old
+        commit. Previously used total_items (open + completed + inline),
+        which wrongly flagged finished-but-quiet projects as stagnant."""
+        (self.test_path / "TODO.md").write_text("- [x] already done\n- [x] also done\n")
+        old_date = "@" + str(int(time.time()) - (p_module.config.health_stagnant_days + 10) * 86400) + " +0000"
+        self._git_commit_all(self.test_path, commit_date=old_date)
+
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        # Sanity: total_items is non-zero (the old, buggy check would trigger here)
+        self.assertGreater(project['todo_metrics']['total_items'], 0)
+        self.assertFalse(project['health_metrics']['stagnant'])
+        self.assertEqual(project['health_metrics']['stagnation_penalty'], 0)
+
+    def test_importance_recency_prefers_commit_time_over_directory_mtime(self):
+        """Regression test: importance's recency score must track the last
+        commit, not the project directory's own mtime. Editing a tracked
+        file doesn't update a directory's mtime on most filesystems (only
+        adding/removing/renaming a direct child does), so two freshly
+        created temp directories both have a 'now' mtime regardless of how
+        old their last commit is -- only last_commit_time distinguishes them."""
+        recent_project_path = self.test_path / "recent"
+        recent_project_path.mkdir()
+        (recent_project_path / "README.md").write_text("# Recent")
+        self._git_commit_all(recent_project_path)
+
+        old_project_path = self.test_path / "old"
+        old_project_path.mkdir()
+        (old_project_path / "README.md").write_text("# Old")
+        old_date = "@" + str(int(time.time()) - (p_module.config.recency_score_days + 10) * 86400) + " +0000"
+        self._git_commit_all(old_project_path, commit_date=old_date)
+
+        recent_project = p_module.get_project_info(recent_project_path, scan_root=self.test_path)
+        old_project = p_module.get_project_info(old_project_path, scan_root=self.test_path)
+
+        self.assertGreater(recent_project['importance_score'], old_project['importance_score'])
+
+    def test_format_vertical_project_non_git_does_not_claim_clean_repo(self):
+        """Regression test: a non-git project must not render as '✓' (clean
+        repo) in the narrow-terminal layout. git_status is empty both for a
+        clean repo and for 'not a git repo at all'; only branch being None
+        distinguishes them."""
+        (self.test_path / "main.py").write_text("print('hi')")
+        project = p_module.get_project_info(self.test_path, scan_root=self.test_path)
+        self.assertIsNone(project['branch'])
+
+        block = p_module.format_vertical_project(project, show_name=False)
+        self.assertNotIn('✓', block)
 
 if __name__ == '__main__':
     unittest.main()

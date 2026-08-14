@@ -20,7 +20,7 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.5.0"
+VERSION = "1.5.2"
 
 # Default point values for health scoring (see HEALTH.md). Kept separate from
 # Config.health_weights so a partial [health_weights] override in a TOML file
@@ -145,18 +145,48 @@ config = Config()
 # Git branch cache to avoid repeated calls
 _git_cache = {}
 
-def get_git_status(project_path: Union[str, Path]) -> str:
-    """Get git status indicators (M=modified, ?=untracked, etc)."""
+def _parse_branch_from_status_line(line: str) -> Optional[str]:
+    """Extract the branch name from a `git status --porcelain --branch`
+    '## ...' line. Handles the branch-only form ('## main'), the
+    upstream-tracking form ('## main...origin/main [ahead 1]'), the
+    no-commits-yet form ('## No commits yet on main'), and detached HEAD
+    ('## HEAD (no branch)', returned as None, the caller falls back to
+    config.default_git_branch there, same as git branch --show-current's
+    empty-output case)."""
+    content = line[2:].strip()
+
+    if content.startswith('HEAD (no branch)'):
+        return None
+
+    prefix = 'No commits yet on '
+    if content.startswith(prefix):
+        content = content[len(prefix):]
+
+    # Drop '...upstream' and/or a trailing '[ahead/behind]' if present
+    content = content.split('...', 1)[0]
+    content = content.split(' [', 1)[0]
+
+    return content.strip() or None
+
+def get_git_branch_and_status(project_path: Union[str, Path]) -> Tuple[Optional[str], str]:
+    """Get the current branch and status indicators (M=modified, ?=untracked,
+    etc) in a single git call.
+
+    `git status --porcelain --branch` already reports the branch name (and
+    ahead/behind state) on its leading '## ...' line, so a separate
+    `git branch --show-current` call was redundant, this replaces what used
+    to be get_git_branch() and get_git_status() as two independent
+    subprocess calls with one.
+    """
     project_path_str = str(project_path)
-    
-    # Check cache first
-    cache_key = f"{project_path_str}_status"
+    cache_key = f"{project_path_str}_branch_and_status"
+
     if cache_key in _git_cache:
         return _git_cache[cache_key]
-    
+
+    branch = None
     status_chars = []
     try:
-        # Check if repo is clean and pushed
         result = subprocess.run(
             ['git', 'status', '--porcelain', '--branch'],
             cwd=project_path,
@@ -168,13 +198,15 @@ def get_git_status(project_path: Union[str, Path]) -> str:
         if result.returncode == 0:
             lines = result.stdout.strip().split('\n')
             has_changes = False
-            
+            branch_from_line = None
+
             for line in lines:
                 if not line:
                     continue
-                    
+
                 # Branch info line starts with ##
                 if line.startswith('##'):
+                    branch_from_line = _parse_branch_from_status_line(line)
                     # Check if branch is ahead/behind
                     if '[ahead' in line and 'behind' in line:
                         status_chars.append('↕')
@@ -183,13 +215,13 @@ def get_git_status(project_path: Union[str, Path]) -> str:
                     elif '[behind' in line:
                         status_chars.append('↓')
                     continue
-                
+
                 # File status lines
                 if len(line) >= 2:
                     has_changes = True
                     index_status = line[0]
                     work_status = line[1]
-                    
+
                     # Add status characters based on git status format
                     if index_status == 'M' or work_status == 'M':
                         if 'M' not in status_chars:
@@ -206,51 +238,44 @@ def get_git_status(project_path: Union[str, Path]) -> str:
                     if index_status == 'U' or work_status == 'U':
                         if 'U' not in status_chars:
                             status_chars.append('U')
-            
+
             # If no changes and no ahead/behind, repo is clean
             if not has_changes and not status_chars:
                 status_chars = ['✓']
-                
+
+            # Detached HEAD (or, defensively, no '##' line at all) has no
+            # branch name to report; fall back the same way
+            # git branch --show-current's empty output used to.
+            branch = branch_from_line if branch_from_line is not None else config.default_git_branch
+
     except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
+        branch = None
         status_chars = []
-    
+
     status_str = ''.join(status_chars) if status_chars else ''
-    _git_cache[cache_key] = status_str
-    return status_str
+    result_pair = (branch, status_str)
+    _git_cache[cache_key] = result_pair
+    return result_pair
 
 def get_git_branch(project_path: Union[str, Path]) -> Optional[str]:
-    """Get the current git branch for a project."""
-    project_path_str = str(project_path)
-    
-    # Check cache first
-    if project_path_str in _git_cache:
-        return _git_cache[project_path_str]
-    
-    branch = None
-    try:
-        result = subprocess.run(
-            ['git', 'branch', '--show-current'],
-            cwd=project_path,
-            capture_output=True,
-            text=True,
-            timeout=config.git_timeout,
-            shell=False
-        )
-        if result.returncode == 0:
-            branch = result.stdout.strip() or config.default_git_branch
-    except subprocess.TimeoutExpired:
-        # Git command timed out, likely a large repo
-        pass
-    except FileNotFoundError:
-        # Git not installed or not a git repo
-        pass
-    except subprocess.SubprocessError:
-        # Other git-related errors
-        pass
-    
-    # Cache the result (including None)
-    _git_cache[project_path_str] = branch
+    """Get the current git branch for a project.
+
+    Thin wrapper over get_git_branch_and_status(); calling both it and
+    get_git_status() costs one subprocess call, not two, the result is
+    cached under a shared key.
+    """
+    branch, _ = get_git_branch_and_status(project_path)
     return branch
+
+def get_git_status(project_path: Union[str, Path]) -> str:
+    """Get git status indicators (M=modified, ?=untracked, etc) for a project.
+
+    Thin wrapper over get_git_branch_and_status(); calling both it and
+    get_git_branch() costs one subprocess call, not two, the result is
+    cached under a shared key.
+    """
+    _, status = get_git_branch_and_status(project_path)
+    return status
 
 def normalize_repo_url(url: str) -> str:
     """Convert a git remote URL into a browsable HTTPS URL.
@@ -972,6 +997,23 @@ def count_ideas_lines(project_path: Union[str, Path], debug_info: List[Dict] = N
     metrics = count_ideas_items(project_path, debug_info)
     return metrics['lines']
 
+def calculate_linear_decay_score(timestamp: Union[int, float, None], window_days: Union[int, float], max_points: Union[int, float]) -> int:
+    """Score a point value that decays linearly from max_points (right now)
+    to 0 at window_days out. Shared by importance's recency score and
+    health's commit-recency signal, kept in one place so a change to the
+    decay shape (or a clamping edge case fix) only has to happen once."""
+    if not timestamp:
+        return 0
+
+    days_since = (datetime.now().timestamp() - timestamp) / 86400
+    if days_since < 0:
+        days_since = 0
+    if days_since >= window_days:
+        return 0
+
+    decay_ratio = 1 - (days_since / window_days)
+    return round(max_points * decay_ratio)
+
 def calculate_recency_score(mod_time: Union[int, float, None]) -> int:
     """Score based on how recently a project was modified.
 
@@ -980,17 +1022,7 @@ def calculate_recency_score(mod_time: Union[int, float, None]) -> int:
     surface in importance sort even when they have no TODO.md, ISSUES.md,
     or IDEAS.md tracked (so the rest of the score would otherwise be 0).
     """
-    if not mod_time:
-        return 0
-
-    days_since_mod = (datetime.now().timestamp() - mod_time) / 86400
-    if days_since_mod < 0:
-        days_since_mod = 0
-    if days_since_mod >= config.recency_score_days:
-        return 0
-
-    decay_ratio = 1 - (days_since_mod / config.recency_score_days)
-    return round(config.recency_score_max * decay_ratio)
+    return calculate_linear_decay_score(mod_time, config.recency_score_days, config.recency_score_max)
 
 def calculate_importance_score(project: Dict[str, Union[str, int, float, Path, List[str], None]]) -> int:
     """Calculate importance score based on enhanced issue and TODO metrics."""
@@ -1029,8 +1061,14 @@ def calculate_importance_score(project: Dict[str, Union[str, int, float, Path, L
         score += project.get('todo_lines', 0) * 10
 
     # Recency: keeps recently-active projects visible even when they carry
-    # no tracked TODOs/issues/ideas
-    score += calculate_recency_score(project.get('mod_time'))
+    # no tracked TODOs/issues/ideas. Prefer the last commit time over the
+    # project directory's own mtime: editing a tracked file doesn't update a
+    # directory's mtime on most filesystems (only adding/removing/renaming a
+    # direct child does), so directory mtime alone badly undercounts routine
+    # editing in a git-tracked project. Falls back to directory mtime for
+    # projects with no git history.
+    recency_reference = project.get('last_commit_time') or project.get('mod_time')
+    score += calculate_recency_score(recency_reference)
 
     return score
 
@@ -1057,24 +1095,29 @@ def calculate_health_score(project_path: Union[str, Path], project: Dict) -> Dic
     }
     signal_points = {name: (weights.get(name, 0) if hit else 0) for name, hit in signal_hits.items()}
 
-    last_commit_time = get_git_last_commit_time(project_path)
+    # Reuse the pre-fetched value if get_project_info already populated it
+    # (the normal path); fall back to a direct lookup for direct/test calls.
+    last_commit_time = project.get('last_commit_time')
+    if 'last_commit_time' not in project:
+        last_commit_time = get_git_last_commit_time(project_path)
     recency_weight = weights.get('recency', 0)
-    recency_points = 0
-    if last_commit_time:
-        days_since_commit = max(0.0, (datetime.now().timestamp() - last_commit_time) / 86400)
-        if days_since_commit < config.health_recency_days:
-            decay_ratio = 1 - (days_since_commit / config.health_recency_days)
-            recency_points = round(recency_weight * decay_ratio)
-    signal_points['recency'] = recency_points
+    signal_points['recency'] = calculate_linear_decay_score(last_commit_time, config.health_recency_days, recency_weight)
 
     # Stagnation penalty: known open work (tracked TODOs or issues) with no
     # recent commits. A specific worse-than-quiet failure mode, not just a
-    # missing-points case, see HEALTH.md.
+    # missing-points case, see HEALTH.md. Uses open TODO count (structured
+    # open items + inline comments, which have no completion tracking so
+    # are always "open"), not total_items, which would count checked-off
+    # TODO.md items as open work and wrongly stagnation-penalize a finished,
+    # quiet project.
     issue_metrics = project.get('issue_metrics')
     todo_metrics = project.get('todo_metrics')
+    todo_open = 0
+    if todo_metrics:
+        todo_open = todo_metrics['structured']['items']['open'] + sum(todo_metrics['inline'].values())
     has_open_work = bool(
         (issue_metrics and issue_metrics['items']['open'] > 0) or
-        (todo_metrics and todo_metrics['total_items'] > 0)
+        todo_open > 0
     )
 
     stagnant = False
@@ -1118,10 +1161,10 @@ def get_project_info(project_path: Union[str, Path], collect_debug: bool = False
     readme_path = project_path / 'README.md'
     project_name = extract_project_name(readme_path) or folder_name
     
-    # Get git branch, status, and remote URL
-    git_branch = get_git_branch(project_path)
-    git_status = get_git_status(project_path)
+    # Get git branch+status (one call), remote URL, and last commit time
+    git_branch, git_status = get_git_branch_and_status(project_path)
     repo_url = get_git_remote_url(project_path)
+    last_commit_time = get_git_last_commit_time(project_path)
     
     # Initialize debug info collections
     tech_debug = [] if collect_debug else None
@@ -1155,6 +1198,7 @@ def get_project_info(project_path: Union[str, Path], collect_debug: bool = False
         'branch': git_branch,
         'git_status': git_status,
         'repo_url': repo_url,
+        'last_commit_time': last_commit_time,
         'technologies': technologies,
         'todo_lines': todo_lines,
         'issue_lines': issue_lines,
@@ -1518,7 +1562,16 @@ def format_vertical_project(project: Dict, show_name: bool = False) -> str:
         title = f"{project['name']} ({project['folder']})"
 
     branch = project['branch'] or '-'
-    status = project['git_status'] or '✓'
+    # git_status is empty both for a clean repo and for "not a git repo at
+    # all" (get_git_branch returns None in the latter case) -- only default
+    # to the clean-repo checkmark when it's actually a git repo, otherwise
+    # '✓' would falsely claim a clean, committed repo that doesn't exist.
+    if project['git_status']:
+        status = project['git_status']
+    elif project['branch'] is not None:
+        status = '✓'
+    else:
+        status = '-'
     lines.append(f"{title}  [{branch}] {status}")
 
     tech = ', '.join(project['technologies']) if project['technologies'] else '-'
