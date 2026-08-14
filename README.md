@@ -105,6 +105,9 @@ git_timeout = 10
 recency_score_max = 100        # Score for a project modified today
 recency_score_days = 90        # Days until recency score decays to 0
 
+[importance_weights]           # Optional: override any subset of the default point values
+issue_open = 30
+
 # Health scoring settings
 health_recency_days = 180      # Days until the commit-recency signal decays to 0
 health_stagnant_days = 365     # Days without a commit before open work counts as stagnant
@@ -176,11 +179,13 @@ Matching is by exact remote URL (owner/repo), not just repo name, so two unrelat
 
 `./p --preview` writes a self-contained HTML page to `<scanned-folder>/index.html` and opens it in your default browser. It's the same project data as the table, but with room the terminal doesn't have:
 
+- **Importance column**: a leading `#` column shows `importance_score`, sortable like any other column; it's unlabelled beyond the hashtag since the header tooltip explains it.
 - **Sortable columns**: click a column header to re-sort; click again to reverse.
 - **Filter box**: narrows the list by name, folder, or tech stack as you type.
+- **Header tooltips**: hover (or focus, via keyboard) any column title for a one-line explanation of what it shows.
 - **Tooltips**: hover (or focus, via keyboard) a Git/#todo/#issue/Health cell for detail the compact table can't show, full status meanings, TODO/issue priority and label breakdowns, the per-signal health score (same data as `-V`), and links to the repo, README, and project folder.
 - **Duplicate cross-links**: a `dup` tag next to a flagged project's name jumps to and briefly highlights the other clone's row.
-- **Attention tags**: `dup`, `stagnant`, and `low health` (below `PREVIEW_LOW_HEALTH_THRESHOLD`, 40 by default) render as small avocado tags. There's no red/yellow severity colour, the visual style (see below) only has two accents.
+- **Attention tags**: `dup`, `stagnant`, and `low health` (below `PREVIEW_LOW_HEALTH_THRESHOLD`, 40 by default) render as small avocado tags. Hovering (or focusing) one explains the specific reason it fired, the other duplicate's remote, the stagnation penalty and threshold, or the health score against the flag cutoff. There's no red/yellow severity colour, the visual style (see below) only has two accents.
 
 The page is one file with no external requests: CSS and JS are inline, the project data is embedded as JSON, and there's no server or build step. The filename is fixed at `index.html` on purpose, so `python -m http.server` in that directory serves it directly. Because of that, `p` refuses to overwrite an `index.html` it didn't generate itself (it checks for a marker comment first), so it won't clobber a real one already in the scanned folder.
 
@@ -225,13 +230,17 @@ The default table shows `#todo` and `#issue` as separate columns. Ideas isn't gi
 - **Ideas**: IDEAS.md files in root, ideas/, docs/, design/ folders
 
 ### Importance Scoring
-Projects are automatically scored based on:
-- Issue severity and priority markers
-- Open vs. completed item ratios for TODOs, issues, and ideas
-- Git repository status (uncommitted changes)
-- TODO urgency (FIXME/BUG comments weighted higher)
-- Active idea development (projects with many ideas score higher)
-- Recency of modification (decays over `recency_score_days`, default 90 days), so an actively-worked-on project still surfaces even if it has no TODO.md, ISSUES.md, or IDEAS.md to track
+
+`importance_score` is unbounded and drives the default sort (`-s importance`). It answers "what needs attention right now," scored from:
+
+- Open issue items (50 pts each), plus a bonus for high (75 pts) or medium (20 pts) priority markers, plus 1x the issue's raw severity score
+- Git repository status (100 pts if there are uncommitted changes)
+- TODO items (5 pts each), with inline FIXME (25 pts) and BUG (40 pts) comments weighted higher, plus 1x the TODO's raw severity score
+- Recency of the last commit (up to 100 pts, decays over `recency_score_days`, default 90 days), so an actively-worked-on project still surfaces even if it has no TODO.md or ISSUES.md to track
+
+Weights are chosen so a single open issue, an uncommitted change, and a same-day commit land in the same rough order of magnitude: a genuinely urgent signal (a high-priority open issue) can still outrank routine activity, but tracking overhead alone won't bury a project you touched an hour ago. Weights are overridable via an `[importance_weights]` table in TOML config, same pattern as `[health_weights]` below.
+
+Ideas (`IDEAS.md`) aren't scored into importance; they exist purely as a backlog you can see via `-V`, `-j`, or `--csv`.
 
 ### Health Scoring
 

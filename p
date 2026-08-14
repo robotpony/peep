@@ -22,7 +22,34 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.5.2"
+VERSION = "1.5.7"
+
+# Default point values for importance scoring. Kept separate from
+# Config.importance_weights so a partial [importance_weights] override in a
+# TOML file doesn't silently drop the rest of the defaults; same pattern as
+# DEFAULT_HEALTH_WEIGHTS below.
+#
+# Rebalanced in 1.5.3: the original values (issue_open=500,
+# issue_priority_high=200, issue_severity=10) let a single tracked issue file
+# swamp everything else in the score, an untriaged open issue outranked a
+# same-day commit by 5x, and recency_score_max (100, see Config) could never
+# matter once any issue was open. These weights instead put open issues,
+# a dirty git status, and same-day recency in the same rough order of
+# magnitude, so a genuinely urgent signal (a high-priority open issue) still
+# wins, but tracking overhead alone doesn't bury active work.
+DEFAULT_IMPORTANCE_WEIGHTS = {
+    'issue_open': 50,
+    'issue_priority_high': 75,
+    'issue_priority_medium': 20,
+    'issue_severity': 1,
+    'issue_lines_fallback': 50,
+    'git_dirty': 100,
+    'todo_severity': 1,
+    'todo_item': 5,
+    'todo_fixme': 25,
+    'todo_bug': 40,
+    'todo_lines_fallback': 10,
+}
 
 # Default point values for health scoring (see HEALTH.md). Kept separate from
 # Config.health_weights so a partial [health_weights] override in a TOML file
@@ -88,6 +115,11 @@ class Config:
         # recency_score_days, capped at recency_score_max for same-day activity.
         self.recency_score_max = 100
         self.recency_score_days = 90
+
+        # Importance scoring: point weights (see DEFAULT_IMPORTANCE_WEIGHTS).
+        # importance_weights holds only user overrides; defaults are merged
+        # in at scoring time, same pattern as health_weights below.
+        self.importance_weights = {}
 
         # Health scoring configuration (see HEALTH.md for the spec).
         # health_weights holds only user overrides; defaults live in
@@ -1096,40 +1128,47 @@ def calculate_recency_score(mod_time: Union[int, float, None]) -> int:
     return calculate_linear_decay_score(mod_time, config.recency_score_days, config.recency_score_max)
 
 def calculate_importance_score(project: Dict[str, Union[str, int, float, Path, List[str], None]]) -> int:
-    """Calculate importance score based on enhanced issue and TODO metrics."""
+    """Calculate importance score based on enhanced issue and TODO metrics.
+
+    Weights (DEFAULT_IMPORTANCE_WEIGHTS, overridable via [importance_weights]
+    in config) are chosen so open issues, a dirty git status, and same-day
+    recency land in the same rough order of magnitude; see the comment on
+    DEFAULT_IMPORTANCE_WEIGHTS for why that matters.
+    """
+    weights = {**DEFAULT_IMPORTANCE_WEIGHTS, **config.importance_weights}
     score = 0
-    
+
     # Enhanced issue scoring using severity and priority
     if 'issue_metrics' in project and project['issue_metrics']:
         issue_metrics = project['issue_metrics']
         # Base score from issue severity
-        score += issue_metrics['severity_score'] * 10
+        score += issue_metrics['severity_score'] * weights['issue_severity']
         # Additional score for open items
-        score += issue_metrics['items']['open'] * 500
+        score += issue_metrics['items']['open'] * weights['issue_open']
         # High priority items get extra weight
-        score += issue_metrics['priority_counts']['high'] * 200
-        score += issue_metrics['priority_counts']['medium'] * 50
+        score += issue_metrics['priority_counts']['high'] * weights['issue_priority_high']
+        score += issue_metrics['priority_counts']['medium'] * weights['issue_priority_medium']
     else:
         # Fallback to legacy line count
-        score += project.get('issue_lines', 0) * 1000
-    
+        score += project.get('issue_lines', 0) * weights['issue_lines_fallback']
+
     # Git status: non-clean repos need attention
     if project['git_status'] and project['git_status'] != '✓':
-        score += 100
-    
+        score += weights['git_dirty']
+
     # Enhanced TODO scoring
     if 'todo_metrics' in project and project['todo_metrics']:
         todo_metrics = project['todo_metrics']
         # Score based on TODO severity
-        score += todo_metrics['severity_score']
+        score += todo_metrics['severity_score'] * weights['todo_severity']
         # Additional score for total items
-        score += todo_metrics['total_items'] * 5
+        score += todo_metrics['total_items'] * weights['todo_item']
         # Inline FIXMEs and BUGs are more urgent
-        score += todo_metrics['inline'].get('fixme', 0) * 25
-        score += todo_metrics['inline'].get('bug', 0) * 40
+        score += todo_metrics['inline'].get('fixme', 0) * weights['todo_fixme']
+        score += todo_metrics['inline'].get('bug', 0) * weights['todo_bug']
     else:
         # Fallback to legacy line count
-        score += project.get('todo_lines', 0) * 10
+        score += project.get('todo_lines', 0) * weights['todo_lines_fallback']
 
     # Recency: keeps recently-active projects visible even when they carry
     # no tracked TODOs/issues/ideas. Prefer the last commit time over the
@@ -1995,6 +2034,25 @@ def _updated_tooltip_html(project: Dict) -> str:
         parts.append('no data')
     return '<br>'.join(parts)
 
+def _flag_tooltip_html(flag: str, project: Dict) -> str:
+    """Tooltip body for an attention-flag chicklet (dup/stagnant/low
+    health): the specific reason the flag fired, since the tag text alone
+    doesn't say why a project was singled out."""
+    if flag == 'dup':
+        others = project.get('duplicate_paths') or []
+        noun = 'clone' if len(others) == 1 else 'clones'
+        return (f'<span class="tip-title">Duplicate</span>shares a git remote with '
+                f'{len(others)} other {noun} in this scan.')
+    if flag == 'stagnant':
+        penalty = (project.get('health_metrics') or {}).get('stagnation_penalty', 0)
+        return (f'<span class="tip-title">Stagnant</span>open TODOs or issues with no '
+                f'commit in {config.health_stagnant_days}+ days, &minus;{penalty} health pts.')
+    if flag == 'low health':
+        score = project.get('health_score')
+        return (f'<span class="tip-title">Low health</span>{score}/100, below the '
+                f'{PREVIEW_LOW_HEALTH_THRESHOLD}-point flag threshold. See the Health cell for the breakdown.')
+    return ''
+
 def _build_preview_row(project: Dict, index: int, path_to_index: Dict[str, int]) -> Dict:
     """One project's worth of pre-rendered data for the preview page's
     JS to sort/filter/display. Tooltip HTML is built here, server-side,
@@ -2015,9 +2073,11 @@ def _build_preview_row(project: Dict, index: int, path_to_index: Dict[str, int])
     ]
 
     updated_ts = project.get('last_commit_time') or project.get('mod_time') or 0
+    flags = _project_flags(project)
 
     return {
         'i': index,
+        'importance': project.get('importance_score', 0),
         'title': title,
         'folder': folder,
         'branch': project.get('branch') or '',
@@ -2035,7 +2095,8 @@ def _build_preview_row(project: Dict, index: int, path_to_index: Dict[str, int])
         'updated': _relative_time(updated_ts),
         'updated_ts': updated_ts,
         'updated_tip': _updated_tooltip_html(project),
-        'flags': _project_flags(project),
+        'flags': flags,
+        'flag_tips': {f: _flag_tooltip_html(f, project) for f in flags},
         'dup_targets': dup_targets,
     }
 
@@ -2097,15 +2158,48 @@ tbody tr.is-flash td { background: var(--avocado-dim); color: var(--brown-950); 
 .health-bar-fill { display: block; height: 100%; background: var(--avocado); }
 .has-tip { position: relative; cursor: default; border-bottom: 1px dotted var(--border); }
 .has-tip .tip {
-  position: absolute; left: 0; top: 100%; margin-top: var(--space-2); z-index: 10;
+  /* Flush against the trigger (no margin-top gap): a tall tip -- the Git
+     cell's is the tallest, branch/status/links -- otherwise overlaps two or
+     three rows below it, and any gap here is distance the cursor has to
+     cross over those rows to reach a link, which is exactly what made links
+     unreachable before. Touching means there's no unguarded strip at all. */
+  position: absolute; left: 0; top: 100%; z-index: 10;
   background: var(--brown-950); border: 1px solid var(--avocado-dim); border-radius: var(--radius);
   padding: var(--space-3) var(--space-4); font-size: 0.75rem; line-height: 1.7; color: var(--cream);
   min-width: 220px; max-width: 320px; white-space: normal;
   opacity: 0; visibility: hidden; transform: translateY(-4px);
-  transition: opacity 0.12s ease, transform 0.12s ease;
+  /* Delayed hide, not delayed show: even flush, the cursor's path to a link
+     lower in the tip still passes over whatever row the tip is overlapping.
+     Without a grace window that row's own hover -- and, worse, its own tip
+     if it has one -- would fire mid-transit. opacity/transform wait 0.35s
+     before fading (a quick diagonal move lands before anything changes),
+     and visibility -- which removes the tip from hit-testing/focus
+     entirely -- waits until that fade finishes (0.5s), not before it.
+     Landing back on the tip (including its links) re-matches
+     :hover/:focus-within below, which zeroes the delay and cancels the
+     pending hide instantly. See the :has() rules further down for the
+     other half of this fix: suppressing every *other* row/tip while this
+     one is open, so transiting over them doesn't fire theirs. */
+  transition: opacity 0.15s ease 0.35s, transform 0.15s ease 0.35s, visibility 0s linear 0.5s;
   box-shadow: 0 8px 24px rgba(0,0,0,0.45);
 }
-.has-tip:hover .tip, .has-tip:focus-within .tip { opacity: 1; visibility: visible; transform: translateY(0); }
+.has-tip:hover .tip, .has-tip:focus-within .tip {
+  opacity: 1; visibility: visible; transform: translateY(0);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0s linear;
+}
+/* While any tip is open (or mid-grace-period-closing, both covered by the
+   same :hover/:focus-within pair the tip itself keys off), every *other*
+   row-hover highlight and has-tip trigger goes inert: pointer-events:none
+   makes the cursor pass through them instead of hitting their own
+   hover/tooltip, so transiting over row 2 on the way to a link in row 1's
+   tip doesn't highlight row 2 or pop row 2's own tip mid-journey. The
+   currently-open one is explicitly excluded so it keeps working normally.
+   :has() is supported in all current major browsers; this is a locally
+   generated page opened in the user's own browser, not content that needs
+   to run on old ones. */
+.panel:has(.has-tip:hover, .has-tip:focus-within) tbody tr:hover td { background: inherit; }
+.panel:has(.has-tip:hover, .has-tip:focus-within) .has-tip:not(:hover):not(:focus-within) { pointer-events: none; }
+.tag.has-tip { border-bottom: 1px solid var(--avocado-dim); }
 .tip a { display: inline-block; margin-top: var(--space-1); }
 .tip .tip-title { color: var(--mustard); font-weight: 600; display: block; margin-bottom: var(--space-2); }
 .tip .ok { color: var(--avocado); }
@@ -2133,13 +2227,16 @@ PREVIEW_JS = """
 
   function rowHtml(r) {
     var flagTags = (r.flags || []).map(function (f) {
+      var tip = (r.flag_tips && r.flag_tips[f]) || '';
+      var tipHtml = tip ? '<div class="tip">' + tip + '</div>' : '';
       if (f === 'dup' && r.dup_targets && r.dup_targets.length) {
-        return '<span class="tag is-link" data-jump="' + r.dup_targets[0] + '" role="button" tabindex="0">dup</span>';
+        return '<span class="tag is-link has-tip" data-jump="' + r.dup_targets[0] + '" role="button" tabindex="0">dup' + tipHtml + '</span>';
       }
-      return '<span class="tag">' + esc(f) + '</span>';
+      return '<span class="tag has-tip" tabindex="0">' + esc(f) + tipHtml + '</span>';
     }).join('');
     return (
       '<tr id="row-' + r.i + '">' +
+      '<td>' + r.importance + '</td>' +
       '<td><div class="proj-title">' + esc(r.title) + '</div>' +
         (flagTags ? '<div class="tag-row">' + flagTags + '</div>' : '') + '</td>' +
       '<td>' + esc(r.branch || '-') + '</td>' +
@@ -2255,18 +2352,19 @@ __MARKER__
   </div>
 
   <div class="panel">
-    <div class="panel-bar"><span>projects</span><span>sorted by __SORT_METHOD__ &middot; click a column to re-sort &middot; hover a cell for details</span></div>
+    <div class="panel-bar"><span>projects</span></div>
     <table>
       <thead>
         <tr>
-          <th><button data-sort="title">Project</button></th>
-          <th><button data-sort="branch">Branch</button></th>
-          <th>Git</th>
-          <th><button data-sort="stack">Stack</button></th>
-          <th><button data-sort="todo_n">#todo</button></th>
-          <th><button data-sort="issue_n">#issue</button></th>
-          <th><button data-sort="health">Health</button></th>
-          <th><button data-sort="updated_ts">Updated</button></th>
+          <th class="has-tip"><button data-sort="importance">#</button><div class="tip"><span class="tip-title">Importance</span>Urgency score: weighted open issues, a dirty git status, TODO/FIXME/BUG density, and recent commit activity. Unbounded; drives the default sort order.</div></th>
+          <th class="has-tip"><button data-sort="title">Project</button><div class="tip"><span class="tip-title">Project</span>Name from the README title, or the folder name if there isn't one.</div></th>
+          <th class="has-tip"><button data-sort="branch">Branch</button><div class="tip"><span class="tip-title">Branch</span>Current git branch.</div></th>
+          <th class="has-tip" tabindex="0">Git<div class="tip"><span class="tip-title">Git</span>Working-tree status. Hover a row's Git cell for what each letter means.</div></th>
+          <th class="has-tip"><button data-sort="stack">Stack</button><div class="tip"><span class="tip-title">Stack</span>Technologies and frameworks detected from project files, dependencies, and source code.</div></th>
+          <th class="has-tip"><button data-sort="todo_n">#todo</button><div class="tip"><span class="tip-title">#todo</span>Open TODO items: TODO.md entries plus inline TODO/FIXME/BUG code comments.</div></th>
+          <th class="has-tip"><button data-sort="issue_n">#issue</button><div class="tip"><span class="tip-title">#issue</span>Open items tracked in ISSUES.md/BUGS.md.</div></th>
+          <th class="has-tip"><button data-sort="health">Health</button><div class="tip"><span class="tip-title">Health</span>Structural maintainability, 0-100: tests, CI, license, README, a remote, and recent activity.</div></th>
+          <th class="has-tip"><button data-sort="updated_ts">Updated</button><div class="tip"><span class="tip-title">Updated</span>Time since the last commit, or directory modification for projects with no git history.</div></th>
         </tr>
       </thead>
       <tbody id="rows"></tbody>
@@ -2283,7 +2381,7 @@ __JS__
 </html>
 """
 
-def generate_preview_html(projects: List[Dict], scan_path: Path, sort_method: str) -> str:
+def generate_preview_html(projects: List[Dict], scan_path: Path) -> str:
     """Build the self-contained preview page for a scan's projects."""
     path_to_index = {str(p['path']): i for i, p in enumerate(projects)}
     rows = [_build_preview_row(p, i, path_to_index) for i, p in enumerate(projects)]
@@ -2303,7 +2401,6 @@ def generate_preview_html(projects: List[Dict], scan_path: Path, sort_method: st
         '__PROJECT_COUNT__': str(len(projects)),
         '__AVG_HEALTH__': str(avg_health),
         '__FLAGGED_COUNT__': str(flagged_count),
-        '__SORT_METHOD__': html.escape(sort_method),
     }
     out = PREVIEW_HTML_TEMPLATE
     for token, value in replacements.items():
@@ -2449,7 +2546,7 @@ def main():
     elif args.csv:
         print(format_csv(projects), end='')
     elif args.preview:
-        preview_html = generate_preview_html(projects, scan_path, args.sort)
+        preview_html = generate_preview_html(projects, scan_path)
         target = write_preview_file(preview_html, scan_path)
         if target is not None:
             open_preview(target)
