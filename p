@@ -22,7 +22,7 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.5.7"
+VERSION = "1.5.10"
 
 # Default point values for importance scoring. Kept separate from
 # Config.importance_weights so a partial [importance_weights] override in a
@@ -549,11 +549,66 @@ def extract_project_name(readme_path: Union[str, Path]) -> Optional[str]:
         pass
     return None
 
+def _scan_dir_for_tech(dir_path: Path, tech_files: Dict[str, List[str]], package_deps: Dict[str, str],
+                        technologies: List[str], debug_info: Optional[List[Dict]], label: str) -> None:
+    """Check one directory (the project root, or an immediate subdirectory
+    for monorepo support, see detect_technologies) for marker files and
+    package.json dependencies. Appends findings to `technologies`/
+    `debug_info` in place. `label` prefixes debug source text ('' for the
+    root, 'subdir/' for a subdirectory) so -V output shows which part of a
+    monorepo a signal came from."""
+    for filename, techs in tech_files.items():
+        if (dir_path / filename).exists():
+            technologies.extend(techs)
+            if debug_info is not None:
+                debug_info.append({
+                    'source': label + filename,
+                    'type': 'file',
+                    'technologies': techs
+                })
+
+    package_json_path = dir_path / 'package.json'
+    if package_json_path.exists():
+        try:
+            with open(package_json_path, 'r', encoding='utf-8') as f:
+                package_data = json.load(f)
+
+            deps = {**package_data.get('dependencies', {}), **package_data.get('devDependencies', {})}
+
+            for dep_name, tech_name in package_deps.items():
+                if dep_name in deps:
+                    technologies.append(tech_name)
+                    if debug_info is not None:
+                        debug_info.append({
+                            'source': f'{label}package.json dependency: {dep_name}',
+                            'type': 'dependency',
+                            'technologies': [tech_name]
+                        })
+
+        except (json.JSONDecodeError, KeyError, UnicodeDecodeError):
+            # Malformed JSON or encoding issues
+            pass
+
+def _subdirs_for_tech_scan(project_path: Path) -> List[Path]:
+    """Immediate subdirectories worth checking for a monorepo's per-package
+    marker files: same hidden/excluded-dir skip the scanner itself uses
+    (see scan_projects), so node_modules/.git/etc never get peeked into.
+    One level only -- deeper nesting isn't worth the added scan cost or the
+    false-positive risk of picking up an unrelated nested tool's manifest."""
+    try:
+        return sorted(
+            (item for item in project_path.iterdir()
+             if item.is_dir() and not item.name.startswith('.') and item.name not in config.exclude_dirs),
+            key=lambda p: p.name
+        )
+    except (PermissionError, OSError):
+        return []
+
 def detect_technologies(project_path: Union[str, Path], debug_info: List[Dict] = None) -> List[str]:
     """Detect technologies used in the project."""
     technologies = []
     project_path = Path(project_path)
-    
+
     # Check for common project files
     tech_files = {
         'package.json': ['JS', 'node.js'],
@@ -587,17 +642,19 @@ def detect_technologies(project_path: Union[str, Path], debug_info: List[Dict] =
     
     # Merge with custom tech files from config
     tech_files.update(config.custom_tech_files)
-    
-    for filename, techs in tech_files.items():
-        if (project_path / filename).exists():
-            technologies.extend(techs)
-            if debug_info is not None:
-                debug_info.append({
-                    'source': filename,
-                    'type': 'file',
-                    'technologies': techs
-                })
-    
+
+    # Default package dependencies (checked against package.json's
+    # dependencies/devDependencies)
+    package_deps = {
+        'react': 'react',
+        'vue': 'vue',
+        'angular': 'angular',
+        'typescript': 'typescript'
+    }
+    package_deps.update(config.custom_package_deps)
+
+    _scan_dir_for_tech(project_path, tech_files, package_deps, technologies, debug_info, '')
+
     # Enhanced Python detection
     if not any('Python' in tech for tech in technologies):
         # Check for .py files
@@ -618,41 +675,27 @@ def detect_technologies(project_path: Union[str, Path], debug_info: List[Dict] =
                     'type': 'pattern',
                     'technologies': ['Python']
                 })
-    
-    # Check package.json for React/Vue/etc
-    package_json_path = Path(project_path) / 'package.json'
-    if package_json_path.exists():
-        try:
-            with open(package_json_path, 'r', encoding='utf-8') as f:
-                package_data = json.load(f)
-            
-            deps = {**package_data.get('dependencies', {}), **package_data.get('devDependencies', {})}
-            
-            # Default package dependencies
-            package_deps = {
-                'react': 'react',
-                'vue': 'vue', 
-                'angular': 'angular',
-                'typescript': 'typescript'
-            }
-            
-            # Merge with custom package dependencies from config
-            package_deps.update(config.custom_package_deps)
-            
-            for dep_name, tech_name in package_deps.items():
-                if dep_name in deps:
-                    technologies.append(tech_name)
-                    if debug_info is not None:
-                        debug_info.append({
-                            'source': f'package.json dependency: {dep_name}',
-                            'type': 'dependency',
-                            'technologies': [tech_name]
-                        })
-                    
-        except (json.JSONDecodeError, KeyError, UnicodeDecodeError):
-            # Malformed JSON or encoding issues
-            pass
-    
+
+    # Monorepo support: a project can have no root-level marker files but
+    # real subpackages one level down, each with its own package.json/
+    # Cargo.toml/etc (e.g. a repo of several independent Obsidian plugins
+    # sharing one README and git history, but no root package.json).
+    # Without this, such a project's Stack comes back blank rather than
+    # even the honest 'n/a' fallback below, since the *.sh scripts a repo
+    # like that often has at its root are enough to convince
+    # _is_empty_or_planning_project() there's "code" here, just not the
+    # kind that identifies a stack.
+    for subdir in _subdirs_for_tech_scan(project_path):
+        _scan_dir_for_tech(subdir, tech_files, package_deps, technologies, debug_info, f'{subdir.name}/')
+        if not any('Python' in tech for tech in technologies) and _has_python_files(subdir):
+            technologies.append('Python')
+            if debug_info is not None:
+                debug_info.append({
+                    'source': f'{subdir.name}/*.py files',
+                    'type': 'pattern',
+                    'technologies': ['Python']
+                })
+
     # Check for static website (index.html without other script technologies)
     index_html_path = Path(project_path) / 'index.html'
     if index_html_path.exists() and not technologies:
@@ -2034,6 +2077,20 @@ def _updated_tooltip_html(project: Dict) -> str:
         parts.append('no data')
     return '<br>'.join(parts)
 
+def _project_tooltip_html(project: Dict) -> str:
+    """Tooltip body for the Project cell: the full local path and the
+    repo's owner/name from its remote, both of which the compact title
+    (README name, or folder name) can leave out or shorten."""
+    parts = ['<span class="tip-title">Project</span>']
+    parts.append(f"path: {html.escape(str(project['path'].resolve()))}")
+    repo_url = project.get('repo_url')
+    if repo_url:
+        repo_name = re.sub(r'^https?://[^/]+/', '', repo_url)
+        parts.append(f"repo: {html.escape(repo_name)}")
+    else:
+        parts.append('repo: no remote configured')
+    return '<br>'.join(parts)
+
 def _flag_tooltip_html(flag: str, project: Dict) -> str:
     """Tooltip body for an attention-flag chicklet (dup/stagnant/low
     health): the specific reason the flag fired, since the tag text alone
@@ -2079,6 +2136,7 @@ def _build_preview_row(project: Dict, index: int, path_to_index: Dict[str, int])
         'i': index,
         'importance': project.get('importance_score', 0),
         'title': title,
+        'title_tip': _project_tooltip_html(project),
         'folder': folder,
         'branch': project.get('branch') or '',
         'git_text': format_git_status_text(project),
@@ -2157,6 +2215,7 @@ tbody tr.is-flash td { background: var(--avocado-dim); color: var(--brown-950); 
 .health-bar { display: inline-block; width: 56px; height: 6px; background: var(--brown-800); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; vertical-align: middle; margin-right: var(--space-2); }
 .health-bar-fill { display: block; height: 100%; background: var(--avocado); }
 .has-tip { position: relative; cursor: default; border-bottom: 1px dotted var(--border); }
+.proj-title.has-tip { border-bottom: none; }
 .has-tip .tip {
   /* Flush against the trigger (no margin-top gap): a tall tip -- the Git
      cell's is the tallest, branch/status/links -- otherwise overlaps two or
@@ -2166,7 +2225,7 @@ tbody tr.is-flash td { background: var(--avocado-dim); color: var(--brown-950); 
   position: absolute; left: 0; top: 100%; z-index: 10;
   background: var(--brown-950); border: 1px solid var(--avocado-dim); border-radius: var(--radius);
   padding: var(--space-3) var(--space-4); font-size: 0.75rem; line-height: 1.7; color: var(--cream);
-  min-width: 220px; max-width: 320px; white-space: normal;
+  min-width: 220px; max-width: min(320px, calc(100vw - 3rem)); white-space: normal;
   opacity: 0; visibility: hidden; transform: translateY(-4px);
   /* Delayed hide, not delayed show: even flush, the cursor's path to a link
      lower in the tip still passes over whatever row the tip is overlapping.
@@ -2200,6 +2259,14 @@ tbody tr.is-flash td { background: var(--avocado-dim); color: var(--brown-950); 
 .panel:has(.has-tip:hover, .has-tip:focus-within) tbody tr:hover td { background: inherit; }
 .panel:has(.has-tip:hover, .has-tip:focus-within) .has-tip:not(:hover):not(:focus-within) { pointer-events: none; }
 .tag.has-tip { border-bottom: 1px solid var(--avocado-dim); }
+/* The table's rightmost columns (Health, Updated: 8th/9th of 9) sit close
+   enough to the browser's right edge that a tip anchored left:0 -- growing
+   rightward from the trigger -- routinely runs past the viewport. Anchoring
+   those two from the right instead makes them grow back into the table,
+   which has room, rather than off the side of the window. Left-anchored
+   columns don't need this: they're closer to the window's left edge, where
+   growing rightward stays on-screen. */
+thead th:nth-child(n+8) .tip, tbody td:nth-child(n+8) .tip { left: auto; right: 0; }
 .tip a { display: inline-block; margin-top: var(--space-1); }
 .tip .tip-title { color: var(--mustard); font-weight: 600; display: block; margin-bottom: var(--space-2); }
 .tip .ok { color: var(--avocado); }
@@ -2237,7 +2304,8 @@ PREVIEW_JS = """
     return (
       '<tr id="row-' + r.i + '">' +
       '<td>' + r.importance + '</td>' +
-      '<td><div class="proj-title">' + esc(r.title) + '</div>' +
+      '<td><div class="proj-title has-tip" tabindex="0">' + esc(r.title) +
+        '<div class="tip">' + r.title_tip + '</div></div>' +
         (flagTags ? '<div class="tag-row">' + flagTags + '</div>' : '') + '</td>' +
       '<td>' + esc(r.branch || '-') + '</td>' +
       '<td class="has-tip" tabindex="0">' + esc(r.git_text || '-') +
@@ -2357,7 +2425,7 @@ __MARKER__
       <thead>
         <tr>
           <th class="has-tip"><button data-sort="importance">#</button><div class="tip"><span class="tip-title">Importance</span>Urgency score: weighted open issues, a dirty git status, TODO/FIXME/BUG density, and recent commit activity. Unbounded; drives the default sort order.</div></th>
-          <th class="has-tip"><button data-sort="title">Project</button><div class="tip"><span class="tip-title">Project</span>Name from the README title, or the folder name if there isn't one.</div></th>
+          <th class="has-tip"><button data-sort="title">Project</button><div class="tip"><span class="tip-title">Project</span>Name from the README title, or the folder name if there isn't one. Hover a row's Project cell for the full local path and repo name.</div></th>
           <th class="has-tip"><button data-sort="branch">Branch</button><div class="tip"><span class="tip-title">Branch</span>Current git branch.</div></th>
           <th class="has-tip" tabindex="0">Git<div class="tip"><span class="tip-title">Git</span>Working-tree status. Hover a row's Git cell for what each letter means.</div></th>
           <th class="has-tip"><button data-sort="stack">Stack</button><div class="tip"><span class="tip-title">Stack</span>Technologies and frameworks detected from project files, dependencies, and source code.</div></th>

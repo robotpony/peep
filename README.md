@@ -183,7 +183,7 @@ Matching is by exact remote URL (owner/repo), not just repo name, so two unrelat
 - **Sortable columns**: click a column header to re-sort; click again to reverse.
 - **Filter box**: narrows the list by name, folder, or tech stack as you type.
 - **Header tooltips**: hover (or focus, via keyboard) any column title for a one-line explanation of what it shows.
-- **Tooltips**: hover (or focus, via keyboard) a Git/#todo/#issue/Health cell for detail the compact table can't show, full status meanings, TODO/issue priority and label breakdowns, the per-signal health score (same data as `-V`), and links to the repo, README, and project folder.
+- **Tooltips**: hover (or focus, via keyboard) a Project/Git/#todo/#issue/Health cell for detail the compact table can't show: the full local path and repo name, full status meanings, TODO/issue priority and label breakdowns, the per-signal health score (same data as `-V`), and links to the repo, README, and project folder.
 - **Duplicate cross-links**: a `dup` tag next to a flagged project's name jumps to and briefly highlights the other clone's row.
 - **Attention tags**: `dup`, `stagnant`, and `low health` (below `PREVIEW_LOW_HEALTH_THRESHOLD`, 40 by default) render as small avocado tags. Hovering (or focusing) one explains the specific reason it fired, the other duplicate's remote, the stagnation penalty and threshold, or the health score against the flag cutoff. There's no red/yellow severity colour, the visual style (see below) only has two accents.
 
@@ -205,6 +205,7 @@ Supports: JavaScript, Python, Rust, Go, Java, PHP, Ruby, Docker, and many more.
 **Special Cases:**
 - Python detection includes traditional files (requirements.txt, setup.py), source files, executables with shebangs, and test files
 - Early-stage projects (README-only, empty git repos, planning documents) are marked as `n/a`
+- **Monorepos**: if the project root has no marker files of its own, `p` also checks one level into each immediate subdirectory (skipping `exclude_dirs`/hidden dirs) for the same markers, so a repo of several sibling packages sharing one README and git history, but no root `package.json`, still gets a Stack instead of coming back blank. `-V` shows which subdirectory each signal came from.
 
 ## TODO, Issue, and Ideas Tracking
 
