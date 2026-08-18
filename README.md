@@ -182,7 +182,7 @@ Matching is by exact remote URL (owner/repo), not just repo name, so two unrelat
 - **Importance column**: a leading `#` column shows `importance_score`, sortable like any other column; it's unlabelled beyond the hashtag since the header tooltip explains it.
 - **Sortable columns**: click a column header to re-sort; click again to reverse.
 - **Filter box**: narrows the list by name, folder, or tech stack as you type.
-- **Header tooltips**: hover (or focus, via keyboard) any column title for a one-line explanation of what it shows.
+- **Header tooltips**: hover (or focus, via keyboard) the `⌘` icon next to a column title for a one-line explanation of what it shows; the title itself isn't a hover target, so the sort button stays the only thing that reacts to it.
 - **Tooltips**: hover (or focus, via keyboard) a Project/Git/#todo/#issue/Health cell for detail the compact table can't show: the full local path and repo name, full status meanings, TODO/issue priority and label breakdowns, the per-signal health score (same data as `-V`), and links to the repo, README, and project folder.
 - **Duplicate cross-links**: a `dup` tag next to a flagged project's name jumps to and briefly highlights the other clone's row.
 - **Attention tags**: `dup`, `stagnant`, and `low health` (below `PREVIEW_LOW_HEALTH_THRESHOLD`, 40 by default) render as small avocado tags. Hovering (or focusing) one explains the specific reason it fired, the other duplicate's remote, the stagnation penalty and threshold, or the health score against the flag cutoff. There's no red/yellow severity colour, the visual style (see below) only has two accents.

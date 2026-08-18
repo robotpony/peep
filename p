@@ -22,7 +22,7 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.5.10"
+VERSION = "1.5.12"
 
 # Default point values for importance scoring. Kept separate from
 # Config.importance_weights so a partial [importance_weights] override in a
@@ -2259,6 +2259,21 @@ tbody tr.is-flash td { background: var(--avocado-dim); color: var(--brown-950); 
 .panel:has(.has-tip:hover, .has-tip:focus-within) tbody tr:hover td { background: inherit; }
 .panel:has(.has-tip:hover, .has-tip:focus-within) .has-tip:not(:hover):not(:focus-within) { pointer-events: none; }
 .tag.has-tip { border-bottom: 1px solid var(--avocado-dim); }
+/* Header info icon: hovering the header text itself used to show its
+   tooltip, which meant the whole header row picked up a dotted "hoverable"
+   underline -- noisy for a row that's mostly a sort button. Scoping the
+   tooltip trigger to this one small glyph keeps the header clean; opacity
+   is its only state change, no underline, no colour shift. 0.7 at rest so
+   it reads as a quiet affix, not another interactive element competing
+   with the sort button. The hover/focus state goes all the way to 1, not
+   a smaller step like 0.9: the .tip popup is a DOM descendant of this
+   icon, so opacity here composites into the popup's own rendering (an
+   opacity < 1 ancestor makes everything inside it translucent too, even
+   though .tip itself is opacity:1) -- anything less than a fully opaque
+   icon while open makes the popup itself blend into the page background
+   behind it. */
+.th-tip { display: inline-block; margin-left: var(--space-2); border-bottom: none; opacity: 0.7; }
+.th-tip:hover, .th-tip:focus-within { opacity: 1; }
 /* The table's rightmost columns (Health, Updated: 8th/9th of 9) sit close
    enough to the browser's right edge that a tip anchored left:0 -- growing
    rightward from the trigger -- routinely runs past the viewport. Anchoring
@@ -2424,15 +2439,15 @@ __MARKER__
     <table>
       <thead>
         <tr>
-          <th class="has-tip"><button data-sort="importance">#</button><div class="tip"><span class="tip-title">Importance</span>Urgency score: weighted open issues, a dirty git status, TODO/FIXME/BUG density, and recent commit activity. Unbounded; drives the default sort order.</div></th>
-          <th class="has-tip"><button data-sort="title">Project</button><div class="tip"><span class="tip-title">Project</span>Name from the README title, or the folder name if there isn't one. Hover a row's Project cell for the full local path and repo name.</div></th>
-          <th class="has-tip"><button data-sort="branch">Branch</button><div class="tip"><span class="tip-title">Branch</span>Current git branch.</div></th>
-          <th class="has-tip" tabindex="0">Git<div class="tip"><span class="tip-title">Git</span>Working-tree status. Hover a row's Git cell for what each letter means.</div></th>
-          <th class="has-tip"><button data-sort="stack">Stack</button><div class="tip"><span class="tip-title">Stack</span>Technologies and frameworks detected from project files, dependencies, and source code.</div></th>
-          <th class="has-tip"><button data-sort="todo_n">#todo</button><div class="tip"><span class="tip-title">#todo</span>Open TODO items: TODO.md entries plus inline TODO/FIXME/BUG code comments.</div></th>
-          <th class="has-tip"><button data-sort="issue_n">#issue</button><div class="tip"><span class="tip-title">#issue</span>Open items tracked in ISSUES.md/BUGS.md.</div></th>
-          <th class="has-tip"><button data-sort="health">Health</button><div class="tip"><span class="tip-title">Health</span>Structural maintainability, 0-100: tests, CI, license, README, a remote, and recent activity.</div></th>
-          <th class="has-tip"><button data-sort="updated_ts">Updated</button><div class="tip"><span class="tip-title">Updated</span>Time since the last commit, or directory modification for projects with no git history.</div></th>
+          <th><button data-sort="importance">#</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">Importance</span>Urgency score: weighted open issues, a dirty git status, TODO/FIXME/BUG density, and recent commit activity. Unbounded; drives the default sort order.</div></span></th>
+          <th><button data-sort="title">Project</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">Project</span>Name from the README title, or the folder name if there isn't one. Hover a row's Project cell for the full local path and repo name.</div></span></th>
+          <th><button data-sort="branch">Branch</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">Branch</span>Current git branch.</div></span></th>
+          <th>Git<span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">Git</span>Working-tree status. Hover a row's Git cell for what each letter means.</div></span></th>
+          <th><button data-sort="stack">Stack</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">Stack</span>Technologies and frameworks detected from project files, dependencies, and source code.</div></span></th>
+          <th><button data-sort="todo_n">#todo</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">#todo</span>Open TODO items: TODO.md entries plus inline TODO/FIXME/BUG code comments.</div></span></th>
+          <th><button data-sort="issue_n">#issue</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">#issue</span>Open items tracked in ISSUES.md/BUGS.md.</div></span></th>
+          <th><button data-sort="health">Health</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">Health</span>Structural maintainability, 0-100: tests, CI, license, README, a remote, and recent activity.</div></span></th>
+          <th><button data-sort="updated_ts">Updated</button><span class="th-tip has-tip" tabindex="0">&#8984;<div class="tip"><span class="tip-title">Updated</span>Time since the last commit, or directory modification for projects with no git history.</div></span></th>
         </tr>
       </thead>
       <tbody id="rows"></tbody>
