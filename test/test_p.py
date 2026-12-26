@@ -118,6 +118,41 @@ class TestProjectScanner(unittest.TestCase):
             "https://github.com/user/repo"
         )
 
+    def test_normalize_repo_url_drops_credentials(self):
+        """Test that users, passwords, tokens and queries never survive."""
+        for url in (
+            "https://me:not-real@github.com/user/repo.git",
+            "https://not-real@github.com/user/repo.git",
+            "https://me:not-real@x@github.com/user/repo.git",
+            "http://me:not-real@github.com/user/repo.git",
+            "https://github.com/user/repo.git?token=not-real",
+            "ssh://me:not-real@github.com/user/repo.git",
+        ):
+            with self.subTest(url=url):
+                self.assertRegex(p_module.normalize_repo_url(url), r"^https?://github\.com/user/repo$")
+
+    def test_no_output_prints_remote_credentials(self):
+        """Test JSON, CSV, the vertical layout and the preview with a token
+        in the remote, and that it still matches a clone without one."""
+        first = self.test_path / "first"
+        second = self.test_path / "second"
+        self._make_repo_with_remote(first, "https://me:not-real@github.com/acme/widgets.git")
+        self._make_repo_with_remote(second, "git@github.com:acme/widgets.git")
+        projects = [p_module.get_project_info(path, scan_root=self.test_path) for path in (first, second)]
+        p_module.mark_duplicate_projects(projects)
+        self.assertTrue(projects[0]['is_duplicate'])
+
+        outputs = {
+            'json': json.dumps(projects, default=str),
+            'csv': p_module.format_csv(projects),
+            'vertical': p_module.format_vertical_output(projects),
+            'preview': p_module.generate_preview_html(projects, self.test_path),
+        }
+        for name, output in outputs.items():
+            with self.subTest(output=name):
+                self.assertIn('github.com/acme/widgets', output)
+                self.assertNotIn('not-real', output)
+
     def test_calculate_recency_score_recent(self):
         """Test that a just-modified project gets the max recency score."""
         import time

@@ -14,7 +14,7 @@ This is "p" (peep) - a sophisticated command-line tool for analyzing and summari
 
 ### Design
 
-`p` is a comprehensive Python script (version 1.6.0) for analyzing software projects with the following capabilities:
+`p` is a comprehensive Python script (version 1.6.1) for analyzing software projects with the following capabilities:
 
 - **Recursive Directory Scanning**: Configurable depth limits and smart exclusion of common build/cache directories
 - **Project Detection**: Identifies projects via README files, package manifests, git repositories, and code patterns
@@ -87,7 +87,7 @@ p [folder] [options]
 - `--exclude EXCLUDE`: Additional directories to exclude (repeatable)
 - `--filter FILTER`: Additional directories to filter/ignore (repeatable, default: archive)
 - `-h, --help`: Display help message
-- `-v, --version`: Display version (currently 1.6.0)
+- `-v, --version`: Display version (currently 1.6.1)
 
 ### Configuration
 Supports TOML configuration files:

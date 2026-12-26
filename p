@@ -22,7 +22,7 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 
 # Default point values for importance scoring. Kept separate from
 # Config.importance_weights so a partial [importance_weights] override in a
@@ -339,8 +339,10 @@ def normalize_repo_url(url: str) -> str:
 
     Handles scp-like syntax (git@host:owner/repo.git) and ssh:// URLs in
     addition to plain https:// remotes, and strips the trailing .git suffix.
+    Any user, password, token or query is dropped here, at the source, since
+    every output prints the result.
     """
-    url = url.strip()
+    url = clean_remote_url(url.strip())
     if url.endswith('.git'):
         url = url[:-4]
 
@@ -2587,7 +2589,8 @@ _SENSITIVE_NAME_RE = re.compile(r'secret|credential|password|passwd|private[-_ ]
 _TOKEN_RE = re.compile(
     r'\b(?:sk-[\w-]{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|xox[a-z]-[\w-]{10,}'
     r'|AKIA[0-9A-Z]{16}|AIza[\w-]{30,})')
-_URL_CREDENTIALS_RE = re.compile(r'(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@', re.IGNORECASE)
+# Up to the last @ before a slash, since a password may hold a raw @.
+_URL_CREDENTIALS_RE = re.compile(r'(\b[a-z][a-z0-9+.-]*://)[^/\s]+@', re.IGNORECASE)
 
 def redact_text(text: str) -> str:
     """Drop credentials in URLs and well-known token shapes from text."""
@@ -3229,7 +3232,6 @@ def add_report_data(projects: List[Dict]) -> None:
                 covered[str(project['path'])] = commit
         report['quiet'] = is_quiet_report(report)
         project['report'] = report
-        project['repo_url'] = clean_remote_url(project.get('repo_url'))
 
 def _count(number: int, noun: str) -> str:
     """'1 stash', '2 stashes'."""
