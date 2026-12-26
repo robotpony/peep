@@ -16,6 +16,7 @@
 - [x] Fix narrow-terminal vertical layout showing '[x]' (clean repo) for non-git project directories
 - [x] Extract the duplicated linear-decay formula (importance recency, health recency) into a shared `calculate_linear_decay_score()` helper
 - [x] Unify branch+status into a single git call (`get_git_branch_and_status`), cutting git subprocess spawns per project from 4 to 3
+- [x] Add a status report (`--report`: git state, open plan items, unanswered questions, and drafts, as Markdown or JSON)
 
 ## Future Enhancements
 - [x] Add caching mechanism for git operations to improve performance on large repositories (proposal: see [GIT_CACHE.md](GIT_CACHE.md))

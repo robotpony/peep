@@ -37,6 +37,7 @@ the question, "where are these projects at," more or less.
 - **Configurable**: Extensive configuration support via TOML files
 - **Multiple Output Formats**: Table (default), JSON, or CSV for programmatic use
 - **HTML Preview**: `--preview` generates a sortable, filterable HTML page with tooltips and opens it in a browser (see [HTML Preview](#html-preview))
+- **Status Report**: `--report` prints a Markdown report of git state, open plan items, unanswered questions, and drafts (see [Status Report](#status-report))
 - **Deep Scanning**: Recursively scans subdirectories with configurable depth limits
 - **Filtering**: Skip unwanted directories like node_modules, .git, __pycache__
 
@@ -78,6 +79,10 @@ the question, "where are these projects at," more or less.
 
 # Generate an HTML preview and open it in a browser
 ./p --preview /path/to/projects
+
+# Print a status report as Markdown, or as JSON
+./p --report /path/to/projects > report.md
+./p --report -j /path/to/projects
 ```
 
 
@@ -125,6 +130,13 @@ filter_dirs = ["archive", "old"]
 ideas_subfolders = ["ideas", "docs", "design"]
 ideas_file_patterns = ["IDEAS", "IDEA"]
 ideas_extensions = [".md", ".txt", ""]
+
+# Status report (--report)
+report_max_items = 5          # Items listed before "and N more"
+report_max_files = 6          # Plan files detailed per project
+report_max_text = 160         # Characters of an item's text
+report_skip_dirs = ["old-docs"]  # Folders not to read Markdown from
+report_owner = "Ana"          # Default: first name in git's user.name
 
 # Custom technology detection
 [custom_tech_files]
@@ -190,6 +202,23 @@ Matching is by exact remote URL (owner/repo), not just repo name, so two unrelat
 The page is one file with no external requests: CSS and JS are inline, the project data is embedded as JSON, and there's no server or build step. The filename is fixed at `index.html` on purpose, so `python -m http.server` in that directory serves it directly. Because of that, `p` refuses to overwrite an `index.html` it didn't generate itself (it checks for a marker comment first), so it won't clobber a real one already in the scanned folder.
 
 Visual style is adapted from [warped-next](https://github.com/robotpony/warped-next)'s Techie direction (`visual-style-next/techie/`): dark chocolate-brown ground, Fira Code, and exactly two accent colours (avocado for interactive/live state, mustard for titles only). The CSS is original to `p`, not read from that project at runtime, so the preview renders correctly even without it checked out; if Fira Code isn't installed locally, it falls back to the system monospace font.
+
+## Status Report
+
+`./p --report [folder]` answers "where do things stand?" in Markdown, for a person or a Claude session to read. It gathers facts and cites them as `file:line`; deciding what matters is up to the reader. A table comes first, then a section per project. Projects that are clean, pushed, and have nothing found open get one line each at the end.
+
+For each project it reports:
+
+- **Git**: the last commit; staged, modified, untracked, and conflicted files; an unfinished merge, rebase, or cherry-pick; ahead and behind, with the date of the last fetch; stashes; branches with commits on no remote; linked worktrees; and whether there's a remote at all. `.DS_Store` is ignored.
+- **Plan**: unchecked `- [ ]` boxes in files named for a plan, to-do list, bugs, issues, testing, review, roadmap, ideas, or backlog, anywhere in the project. The first section with open items is listed, and later ones are counted. Plain bullets count under an `## Open` heading. An item with `#snooze/YYYY-MM-DD` shows as due once the date comes, and is only counted until then. Files with no checkboxes are named as not counted.
+- **Waiting on the owner**: blank `Answer:` lines, which are reliable, and items under headings such as Open questions, Questions, Open, or Waiting, which are a guess. Items that are struck through, have an answer, or say Answered, Decided, or Settled are left out.
+- **Writing**: Markdown with `draft: true` front matter, or in a drafts, outline, or story folder, with its word count and date.
+
+The report never writes to a project and never uses the network, so ahead and behind are only as fresh as the last fetch. It strips credentials from URLs, hides common token formats, and doesn't read files named for secrets.
+
+Worktrees and submodules are covered by their parent repo. A second clean clone at the same commit points to the first. Hidden folders, build output, templates, test fixtures, and archived or completed work are skipped.
+
+With `-j`, each project in the usual JSON gets a `report` object with the same data, holding up to 20 items per section where the Markdown shows 5. `--report` doesn't combine with `--csv` or `--preview`.
 
 ## Technology Detection
 
@@ -266,6 +295,7 @@ Weights are overridable via a `[health_weights]` table in TOML config; see the E
 - `-j, --json`: Output results as JSON (mutually exclusive with `--csv`/`--preview`)
 - `--csv`: Output results as CSV, one row per project (mutually exclusive with `-j`/`--preview`)
 - `--preview`: Generate an HTML preview page (`<folder>/index.html`) and open it in a browser (mutually exclusive with `-j`/`--csv`); see [HTML Preview](#html-preview)
+- `--report`: Print a Markdown status report, or add its data to the JSON with `-j` (not with `--csv`/`--preview`); see [Status Report](#status-report)
 - `-V, --verbose`: Show debug information about sources of TODOs, issues, ideas, and technologies
 - `--show-name`: Include Name column in table output (off by default for compact display)
 - `--no-progress`: Disable progress indicators  

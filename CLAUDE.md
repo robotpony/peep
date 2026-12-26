@@ -14,7 +14,7 @@ This is "p" (peep) - a sophisticated command-line tool for analyzing and summari
 
 ### Design
 
-`p` is a comprehensive Python script (version 1.5.12) for analyzing software projects with the following capabilities:
+`p` is a comprehensive Python script (version 1.6.0) for analyzing software projects with the following capabilities:
 
 - **Recursive Directory Scanning**: Configurable depth limits and smart exclusion of common build/cache directories
 - **Project Detection**: Identifies projects via README files, package manifests, git repositories, and code patterns
@@ -23,6 +23,7 @@ This is "p" (peep) - a sophisticated command-line tool for analyzing and summari
 - **Enhanced TODO/Issue Tracking**: Structured parsing of markdown files plus inline code comment scanning
 - **Importance Scoring**: Intelligent prioritization based on open issues, git changes, pending TODOs, and recency
 - **Health Scoring**: Separate 0-100 maintainability score (tests, CI, license, docs, remote, recent activity, stagnation penalty), shown in the default table's Health column, plus JSON/CSV/`-V`; see HEALTH.md
+- **Status Report**: `--report` gathers git state, open plan items, unanswered questions, and drafts as Markdown, or as a `report` object per project with `-j`. It must never write to a scanned project or use the network, and its extra git calls run only in this mode
 - **Multiple Output Formats**: Rich terminal tables, JSON, or CSV for programmatic use
 - **Configuration Support**: TOML-based configuration with user and project-specific overrides
 
@@ -79,13 +80,14 @@ p [folder] [options]
 - `-s, --sort [alpha|modified|created|importance]`: Sort projects (default: importance)
 - `-j, --json`: Output results as JSON (mutually exclusive with `--csv`)
 - `--csv`: Output results as CSV, one row per project (mutually exclusive with `-j`)
+- `--report`: Print a Markdown status report (combines with `-j`, not with `--csv` or `--preview`)
 - `-V, --verbose`: Show debug information about sources of TODOs, issues, and technologies
 - `--show-name`: Include Name column in table output (off by default for compact display)
 - `--no-progress`: Disable progress indicators
 - `--exclude EXCLUDE`: Additional directories to exclude (repeatable)
 - `--filter FILTER`: Additional directories to filter/ignore (repeatable, default: archive)
 - `-h, --help`: Display help message
-- `-v, --version`: Display version (currently 1.0.0)
+- `-v, --version`: Display version (currently 1.6.0)
 
 ### Configuration
 Supports TOML configuration files:
@@ -95,5 +97,6 @@ Supports TOML configuration files:
 ### Output Formats
 - **Table**: Rich Unicode terminal tables with responsive sizing
 - **JSON**: Structured data with full metadata for programmatic use
+- **Report**: Markdown status report (`--report`); see README's Status Report section for what counts as open, waiting, or a draft
 - **CSV**: One flattened row per project (`--csv`) for spreadsheets and quick scripting
 - **Verbose**: Additional debug information showing technology detection sources

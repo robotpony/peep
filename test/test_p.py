@@ -4,6 +4,7 @@ import unittest
 import tempfile
 import shutil
 import io
+import json
 import subprocess
 import time
 from unittest.mock import patch
@@ -1072,6 +1073,362 @@ def main():
         dup_col = header.index('duplicate_of')
         self.assertEqual(rows[1][dup_col], str(second))
         self.assertEqual(rows[2][dup_col], str(first))
+
+    # --- Report mode (--report) ---
+
+    def _git(self, path, *args):
+        """Run git in a temporary repo, failing the test on error."""
+        env = dict(os.environ, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='test@example.com',
+                   GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='test@example.com')
+        result = subprocess.run(['git', *args], cwd=path, capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def _make_pushed_repo(self, name="work"):
+        """Create a repo with one commit on main, pushed to a local bare repo."""
+        remote = self.test_path / "remotes" / f"{name}.git"
+        remote.mkdir(parents=True)
+        self._git(remote, 'init', '-q', '--bare', '-b', 'main')
+        repo = self.test_path / "projects" / name
+        repo.mkdir(parents=True)
+        self._git(repo, 'init', '-q', '-b', 'main')
+        self._commit_file(repo, 'README.md', f"# {name}\n", 'First commit')
+        self._git(repo, 'remote', 'add', 'origin', str(remote))
+        self._git(repo, 'push', '-q', '-u', 'origin', 'main')
+        return repo
+
+    def _commit_file(self, repo, name, text, message):
+        (repo / name).write_text(text)
+        self._git(repo, 'add', name)
+        self._git(repo, 'commit', '-q', '-m', message)
+
+    def _run_report(self, *args):
+        """Run p as a command on the projects folder and return its output."""
+        result = subprocess.run([sys.executable, p_script_path, '--report', *args, str(self.test_path / "projects")],
+                                cwd=self.test_dir, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_report_git_clean_pushed_repo_is_quiet(self):
+        """A clean, pushed repo with nothing open collapses to one line, and
+        .DS_Store doesn't count as a change."""
+        repo = self._make_pushed_repo()
+        (repo / ".DS_Store").write_text("noise")
+        git = p_module.collect_git_report(repo)
+        self.assertEqual((git['state'], git['branch'], git['upstream']), ('ok', 'main', 'origin/main'))
+        self.assertEqual((git['ahead'], git['behind'], git['changed_files']), (0, 0, 0))
+        self.assertEqual(git['last_commit']['subject'], 'First commit')
+
+        output = self._run_report()
+        self.assertIn('1 project, 1 quiet', output)
+        self.assertIn('- work: main, last commit', output)
+        self.assertNotIn('## work', output)
+
+    def test_report_git_changed_files_by_kind(self):
+        """Files are listed as staged, modified or untracked; renames and
+        names with spaces parse, and a file can be both staged and modified."""
+        repo = self._make_pushed_repo()
+        self._commit_file(repo, 'old name.txt', 'some text\n' * 5, 'Second')
+        self._git(repo, 'mv', 'old name.txt', 'new name.txt')
+        (repo / 'README.md').write_text('# staged\n')
+        self._git(repo, 'add', 'README.md')
+        (repo / 'README.md').write_text('# and modified\n')
+        (repo / 'notes.txt').write_text('x')
+        git = p_module.collect_git_report(repo)
+        self.assertEqual(sorted(git['staged']), ['README.md', 'new name.txt'])
+        self.assertEqual(git['modified'], ['README.md'])
+        self.assertEqual(git['untracked'], ['notes.txt'])
+        self.assertEqual(git['changed_files'], 3)
+        self.assertEqual(git['ahead'], 1)
+
+    def test_report_git_merge_conflict(self):
+        """An unfinished merge is named, with its conflicted file."""
+        repo = self._make_pushed_repo()
+        self._git(repo, 'checkout', '-q', '-b', 'other')
+        self._commit_file(repo, 'README.md', 'theirs\n', 'Theirs')
+        self._git(repo, 'checkout', '-q', 'main')
+        self._commit_file(repo, 'README.md', 'ours\n', 'Ours')
+        subprocess.run(['git', 'merge', 'other'], cwd=repo, capture_output=True)
+        git = p_module.collect_git_report(repo)
+        self.assertEqual(git['operation'], 'merge')
+        self.assertEqual(git['conflicted'], ['README.md'])
+        self.assertIn('Unfinished merge', self._run_report())
+
+    def test_report_git_no_remote_stash_and_local_branches(self):
+        """Stashes, branches on no remote, and a missing remote are reported."""
+        repo = self._make_pushed_repo()
+        self._git(repo, 'checkout', '-q', '-b', 'idea')
+        self._commit_file(repo, 'a.txt', 'a', 'A')
+        self._commit_file(repo, 'b.txt', 'b', 'B')
+        self._git(repo, 'checkout', '-q', 'main')
+        (repo / 'README.md').write_text('changed')
+        self._git(repo, 'stash', 'push', '-q', '-m', 'half done')
+        git = p_module.collect_git_report(repo)
+        self.assertEqual(git['unpushed_branches'], [{'name': 'idea', 'commits': 2, 'remote_differs': False}])
+        self.assertEqual(len(git['stashes']), 1)
+        self.assertIn('half done', git['stashes'][0]['message'])
+        self.assertTrue(git['has_remote'])
+
+        self._git(repo, 'remote', 'remove', 'origin')
+        self.assertFalse(p_module.collect_git_report(repo)['has_remote'])
+        self.assertIn('**No remote**', self._run_report())
+
+    def test_report_git_ahead_and_behind(self):
+        """Ahead and behind come from the last fetch, whose date is given."""
+        repo = self._make_pushed_repo()
+        self._commit_file(repo, 'a.txt', 'a', 'Pushed, then dropped here')
+        self._git(repo, 'push', '-q')
+        self._git(repo, 'reset', '-q', '--hard', 'HEAD~1')
+        self._commit_file(repo, 'b.txt', 'b', 'Only here')
+        self.assertIsNone(p_module.collect_git_report(repo)['last_fetch'])
+        self._git(repo, 'fetch', '-q')
+        git = p_module.collect_git_report(repo)
+        self.assertEqual((git['ahead'], git['behind']), (1, 1))
+        self.assertIsNotNone(git['last_fetch'])
+
+    def test_report_git_failure_is_not_clean(self):
+        """A git error is reported as unknown, never as clean or quiet."""
+        repo = self._make_pushed_repo()
+        with patch.dict(p_module.__dict__, {'_report_git': lambda *args: None}):
+            git = p_module.collect_git_report(repo)
+        self.assertEqual(git, {'state': 'error'})
+        self.assertEqual(p_module.collect_git_report(self.test_path), {'state': 'none'})
+        self.assertFalse(p_module.is_quiet_report({'git': git}))
+
+    def test_report_folds_worktrees_into_their_repo(self):
+        """Linked worktrees, hidden or beside the repo, are listed under it
+        and their plan files aren't read twice."""
+        repo = self._make_pushed_repo()
+        self._commit_file(repo, 'PLAN.md', '- [ ] Only once\n', 'Plan')
+        self._git(repo, 'worktree', 'add', '-q', '-b', 'one', str(repo / '.claude' / 'worktrees' / 'one'))
+        self._git(repo, 'worktree', 'add', '-q', '-b', 'two', str(repo.parent / 'work-two'))
+        output = json.loads(self._run_report('-j'))
+        self.assertEqual([p['folder'] for p in output['projects']], ['work'])
+        report = output['projects'][0]['report']
+        self.assertEqual(sorted(tree['branch'] for tree in report['git']['worktrees']), ['one', 'two'])
+        self.assertEqual(report['plan']['open_items'], 1)
+
+    def test_report_submodule_is_not_a_project(self):
+        """A submodule is covered by its parent, whose documents don't
+        include the submodule's."""
+        module = self._make_pushed_repo('module')
+        self._commit_file(module, 'PLAN.md', '- [ ] Belongs to the module\n', 'Plan')
+        parent = self._make_pushed_repo('parent')
+        self._git(parent, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', str(module), 'theme')
+        self.assertTrue(p_module.is_submodule(parent / 'theme'))
+        projects = [{'path': parent}, {'path': parent / 'theme'}, {'path': module}]
+        self.assertEqual(p_module.filter_report_projects(projects), [{'path': parent}, {'path': module}])
+        self.assertEqual(p_module.collect_documents_report(parent)['plan']['files'], [])
+
+    def test_report_clean_clone_points_to_the_first(self):
+        """A second clean clone at the same commit doesn't repeat the items."""
+        repo = self._make_pushed_repo()
+        self._commit_file(repo, 'PLAN.md', '- [ ] Only once\n', 'Plan')
+        self._git(repo, 'push', '-q')
+        self._git(repo.parent, 'clone', '-q', str(self.test_path / 'remotes' / 'work.git'), 'again')
+        projects = json.loads(self._run_report('-j', '-s', 'alpha'))['projects']
+        self.assertEqual([p['report']['plan']['open_items'] for p in projects], [1, 0])
+        self.assertTrue(projects[1]['report']['same_as'].endswith('/again'))
+
+    def test_report_does_not_write_to_projects(self):
+        """The report leaves every file alone, the git index included, even
+        when `git status` would like to refresh it."""
+        repo = self._make_pushed_repo()
+        os.utime(repo / 'README.md', (1, 1))  # makes the index's cached stat stale
+
+        def snapshot():
+            return {str(f): (f.stat().st_mtime_ns, f.read_bytes()) for f in self.test_path.rglob('*') if f.is_file()}
+
+        before = snapshot()
+        self._run_report()
+        self._run_report('-j')
+        self.assertEqual(snapshot(), before)
+
+    def test_parse_plan_sections_and_counts(self):
+        """Open boxes are grouped by heading, first open section first; code
+        blocks, comments, and ticked or struck items don't count."""
+        sections = p_module.parse_plan("""# Plan
+## Phase 1
+- [x] Done
+## Phase 2
+### Parts
+- [ ] First
+  - [ ] Nested
+1. [ ] Numbered
+- [ ] ~~Dropped~~
+- Plain note
+```
+- [ ] In code
+```
+<!--
+- [ ] In a comment
+-->
+## Phase 3
+- [ ] Later
+""", '2026-12-24')
+        self.assertEqual([(s['heading'], s['open']) for s in sections], [('Phase 2 \u203a Parts', 3), ('Phase 3', 1)])
+        self.assertEqual(sections[0]['items'][0], {'line': 6, 'text': 'First', 'snooze': None, 'due': False})
+        self.assertEqual(sections[1]['items'][0]['line'], 18)
+
+    def test_parse_plan_open_heading_takes_plain_bullets(self):
+        """Plain bullets under '## Open' are open; those under Fixed aren't,
+        and both sides of a conflict count once."""
+        sections = p_module.parse_plan("""# Bugs
+## Open #todo
+<<<<<<< HEAD
+- [ ] **Crash** on start
+=======
+- **Crash** on start
+>>>>>>> other
+- Second bug
+  - its detail
+- ~~Gone~~
+- None yet
+## Fixed
+- Old bug
+""", '2026-12-24')
+        self.assertEqual([i['text'] for i in sections[0]['items']], ['Crash on start', 'Second bug'])
+        self.assertEqual(len(sections), 1)
+
+    def test_parse_plan_snooze(self):
+        """Snoozes are due once their date comes, a heading's covers its
+        items, and a date that isn't real is ignored."""
+        sections = p_module.parse_plan("""## Now
+- [ ] Past #snooze/2026-12-01
+- [ ] Today #snooze/2026-12-24
+- [ ] Future #snooze/2027-01-01
+- [ ] Not a date #snooze/2026-13-45
+- [x] Done #snooze/2026-12-01
+## Held #snooze/2027-02-01
+- [ ] Covered
+- [ ] Its own #snooze/2026-12-02
+""", '2026-12-24')
+        self.assertEqual([(s['open'], s['due'], s['snoozed']) for s in sections], [(4, 2, 1), (2, 1, 1)])
+        self.assertEqual(sections[0]['items'][0]['text'], 'Past')
+
+    def test_parse_waiting_blank_answers(self):
+        """Blank Answer lines are found with their question; filled ones, on
+        the line or below it, aren't."""
+        answers, sections = p_module.parse_waiting("""## Questions
+1. **Colour**: which one? Recommended: blue.
+   Answer:
+2. Size?
+   Answer: Large. (Bruce, 2026-12-01)
+3. Shape?
+   Answer:
+   Round, I think.
+4. A long one?
+
+   With more detail.
+
+   **Answer:**
+
+5. Not answered at all?
+```
+Answer:
+```
+""")
+        self.assertEqual([(a['line'], a['question']) for a in answers],
+                         [(3, '1. Colour: which one? Recommended: blue.'), (13, '4. A long one?')])
+        self.assertEqual([i['text'] for i in sections[0]['items']], ['Not answered at all?'])
+
+    def test_parse_waiting_answered_wording(self):
+        """Struck, answered, decided and settled items are left out; words
+        that only sound like it aren't mistaken for an answer."""
+        _, sections = p_module.parse_waiting("""## Open questions
+1. ~~Which verbs?~~ Settled by Ana.
+2. **Clocks**: settled with Ana, 2026-11-25.
+3. Answered 2026-11-16: yes.
+4. Which database? *Decided* (Ana): SQLite.
+5. Does it fit? Decided last, once the format settles.
+6. The look, to be decided.
+7. None.
+### Answered
+- Old question?
+### For the site
+- New question?
+""")
+        self.assertEqual([(s['heading'], s['open']) for s in sections], [('Open questions', 2), ('For the site', 1)])
+        self.assertEqual([i['line'] for i in sections[0]['items']], [6, 7])
+
+    def test_parse_waiting_heading_choice(self):
+        """Only headings meant for the owner count, 'Questions' needs items
+        that ask something, and a plan's Open list is left to parse_plan()."""
+        parse = p_module.parse_waiting
+        self.assertEqual(len(parse("## Questions for Ana\n- Which one?\n", 'Ana')[1]), 1)
+        self.assertEqual(parse("## Questions for John\n- Which one?\n", 'Ana')[1], [])
+        self.assertEqual(parse("## Questions\n- Q1. A session MUST post them.\n")[1], [])
+        self.assertEqual(parse("### Open In\n- A setting\n")[1], [])
+        self.assertEqual(len(parse("## Open\n- A thing\n")[1]), 1)
+        self.assertEqual(parse("## Open\n- A thing\n", plan_file=True)[1], [])
+        self.assertEqual(parse("## Questions\nQuestions 1 to 2: all as recommended.\n\n1. This?\n2. That?\n")[1], [])
+
+    def test_report_writing_in_progress(self):
+        """Drafts by front matter or folder are listed; templates, output and
+        published posts aren't."""
+        files = {
+            'content/yaml.md': '---\ntitle: "A post"\ndraft: true # for now\n---\nThree words here\n',
+            'content/toml.md': '+++\ndraft = true\n+++\nTwo words\n',
+            'content/live.md': '---\ndraft: false\n---\nText\n',
+            'content/about-drafts.md': 'Set `draft: true`:\n\n---\ndraft: true\n---\n',
+            'docs/story/world.md': 'Once upon a time\n',
+            'docs/story/README.md': 'About this folder\n',
+            'archetypes/default.md': '---\ndraft: true\n---\n',
+            'public/drafts/copy.md': 'Output\n',
+            'tests/fixtures/drafts/sample.md': 'Fixture\n',
+        }
+        for name, text in files.items():
+            path = self.test_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        writing = {w['file']: w for w in p_module.collect_documents_report(self.test_path)['writing']}
+        self.assertEqual(sorted(writing), ['content/toml.md', 'content/yaml.md', 'docs/story/world.md'])
+        self.assertEqual((writing['content/yaml.md']['title'], writing['content/yaml.md']['words']), ('A post', 3))
+
+    def test_report_caps_say_what_was_left_out(self):
+        """Lists are cut to report_max_items and the rest is counted."""
+        repo = self._make_pushed_repo()
+        items = ''.join(f'- [ ] Item {n} ' + 'x' * 500 + '\n' for n in range(30))
+        (repo / 'TODO.md').write_text('## Next\n' + items)
+        output = self._run_report()
+        self.assertIn('`TODO.md`: 30 open', output)
+        self.assertIn('- and 25 more', output)
+        self.assertNotIn('x' * 200, output)
+        plan = p_module.collect_documents_report(repo)['plan']
+        self.assertEqual(plan['files'][0]['sections'][0]['open'], 30)
+        self.assertEqual(len(plan['files'][0]['sections'][0]['items']), p_module.REPORT_JSON_ITEMS)
+
+    def test_report_notes_plans_it_cannot_count(self):
+        """A plan with no checkboxes is named, not passed off as finished."""
+        repo = self._make_pushed_repo()
+        self._commit_file(repo, 'PLAN.md', '## Next\n- Build the thing\n', 'Plan')
+        self._git(repo, 'push', '-q')
+        self.assertIn('not counted, no checkboxes: `PLAN.md`', self._run_report())
+
+    def test_report_keeps_secrets_out(self):
+        """Remote credentials and tokens are stripped, and files named for
+        secrets aren't read, not even through a symlink."""
+        self.assertEqual(p_module.clean_remote_url('https://me:not-real@example.com/a/b?token=x'),
+                         'https://example.com/a/b')
+        self.assertEqual(p_module.redact_text('key ghp_' + 'a' * 36), 'key [redacted]')
+        repo = self._make_pushed_repo()
+        (repo / 'secrets-todo.md').write_text('- [ ] not-real\n')
+        (repo / '.env').write_text('- [ ] not-real\n')
+        (repo / 'TODO.md').symlink_to(repo / '.env')
+        self._git(repo, 'remote', 'set-url', 'origin', 'https://me:not-real@example.com/a/b.git')
+        self.assertNotIn('not-real', self._run_report())
+        self.assertNotIn('not-real', self._run_report('-j'))
+
+    def test_report_only_changes_output_when_asked(self):
+        """Without --report, the JSON has no report data, and --report is
+        refused with --csv."""
+        self._make_pushed_repo()
+        folder = str(self.test_path / 'projects')
+        plain = subprocess.run([sys.executable, p_script_path, '-j', folder], capture_output=True, text=True)
+        self.assertNotIn('report', json.loads(plain.stdout)['projects'][0])
+        refused = subprocess.run([sys.executable, p_script_path, '--report', '--csv', folder],
+                                 capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 2)
 
 if __name__ == '__main__':
     unittest.main()

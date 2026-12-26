@@ -22,7 +22,7 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-VERSION = "1.5.12"
+VERSION = "1.6.0"
 
 # Default point values for importance scoring. Kept separate from
 # Config.importance_weights so a partial [importance_weights] override in a
@@ -155,6 +155,13 @@ class Config:
         
         # Display configuration
         self.show_name_column = False
+
+        # Report mode (--report) configuration
+        self.report_max_items = 5       # Items listed before "and N more"
+        self.report_max_files = 6       # Plan files detailed per project
+        self.report_max_text = 160      # Characters of an item's text
+        self.report_skip_dirs = []      # Added to REPORT_SKIP_DIRS
+        self.report_owner = ''          # Default: first name in git's user.name
         
         # Load configuration files
         self._load_config()
@@ -2528,6 +2535,964 @@ def open_preview(target: Path) -> None:
     if not opened:
         print("Could not auto-open a browser; open the URL above manually.", file=sys.stderr)
 
+# --- Report mode (--report) -------------------------------------------------
+#
+# Gathers the facts behind "where do things stand?" for each project: git
+# state, open plan items, unanswered questions and drafts. It only collects
+# and cites; judging what matters is left to the reader. It never writes to a
+# scanned project and never uses the network. Everything here runs only when
+# --report is given.
+
+# Folder names (lowercase) the report never reads Markdown from: build
+# output, dependencies, boilerplate, test data and finished work. Hidden
+# folders and nested repos (submodules, worktrees, clones) are skipped too.
+REPORT_SKIP_DIRS = {
+    'build', 'dist', 'node_modules', 'out', 'public', 'resources', 'target', 'vendor', 'venv',
+    'archetypes', 'commands', 'skills', 'template', 'templates',
+    'example', 'examples', 'examplesite', 'fixtures', 'samples', 'test', 'testdata', 'tests', 'worktrees',
+    'archive', 'archived', 'completed', 'shelved',
+}
+
+# Markdown larger than this is skipped, and the report says so.
+REPORT_MAX_FILE_BYTES = 2 * 1024 * 1024
+
+# Items kept per section in the JSON. The Markdown shows fewer
+# (config.report_max_items); counts always cover everything found.
+REPORT_JSON_ITEMS = 20
+
+# Plan-type files, matched on the file name without its extension:
+# PLAN, docs/REVIEW, playtest_plan, code-review-2026-12-10. At most two words
+# come first, so a post called the-art-of-code-review isn't one.
+_PLAN_FILE_RE = re.compile(
+    r'^(?:[^-_ ]+[-_ ]){0,2}(plan|todos?|bugs?|issues?|testing|review|roadmap|ideas?|backlog)'
+    r'(?:[-_ ]\d{4}-\d{2}-\d{2})?$', re.IGNORECASE)
+_PLAN_KINDS = {'bug': 'bugs', 'bugs': 'bugs', 'issue': 'bugs', 'issues': 'bugs', 'testing': 'tests'}
+
+_HEADING_RE = re.compile(r'^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$')
+_LIST_ITEM_RE = re.compile(r'^(\s*)(?:[-*+]|\d+[.)])\s+(?:\[(.)\](?:\s+|$))?(.*)$')
+_QUESTION_PARAGRAPH_RE = re.compile(r'^\*\*Q\d+\b')
+_ANSWER_RE = re.compile(r'^[\s>*_+-]*Answer\s*(?:\([^)]*\))?\s*[*_]*\s*:\s*[*_]*\s*(.*)$', re.IGNORECASE)
+_SNOOZE_RE = re.compile(r'#snooze/(\d{4}-\d{2}-\d{2})\b')
+
+# "Answered", "Decided" or "Settled" where it opens a clause, so "to be
+# decided", "not settled" and "Decided last, once..." don't count.
+_ANSWERED_RE = re.compile(
+    r'(?:^|[.?!:;,)*~(]\s*)[*_]*(?:answered|decided|settled)\b(?!\s+(?:last|later|once|when|after)\b)',
+    re.IGNORECASE)
+_CLOSED_HEADING_RE = re.compile(
+    r'\b(?:answers|answered|decided|decisions|settled|closed|resolved|fixed|done)\b', re.IGNORECASE)
+_NOTHING_RE = re.compile(r'^[*_]*(?:none|nothing|n/a)\b', re.IGNORECASE)
+
+_SENSITIVE_NAME_RE = re.compile(r'secret|credential|password|passwd|private[-_ ]?key|api[-_ ]?keys?', re.IGNORECASE)
+_TOKEN_RE = re.compile(
+    r'\b(?:sk-[\w-]{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|xox[a-z]-[\w-]{10,}'
+    r'|AKIA[0-9A-Z]{16}|AIza[\w-]{30,})')
+_URL_CREDENTIALS_RE = re.compile(r'(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@', re.IGNORECASE)
+
+def redact_text(text: str) -> str:
+    """Drop credentials in URLs and well-known token shapes from text."""
+    return _TOKEN_RE.sub('[redacted]', _URL_CREDENTIALS_RE.sub(r'\1', text))
+
+def clean_remote_url(url: Optional[str]) -> Optional[str]:
+    """Strip the user, password and query from a remote URL."""
+    if not url:
+        return url
+    return redact_text(url).split('?', 1)[0]
+
+def _report_text(text: str, limit: Optional[int] = None) -> str:
+    """Make text from a scanned file or commit safe to quote on one line:
+    no control characters, bold or comment openers, redacted, and truncated."""
+    limit = limit or config.report_max_text
+    text = redact_text(text)
+    text = ''.join(ch if ch.isprintable() else ' ' for ch in text)
+    text = ' '.join(text.replace('**', '').replace('<!--', '<! --').split())
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + '…'
+    if text.count('`') % 2:
+        text += '`'
+    return text
+
+def _report_date(timestamp: Optional[float]) -> Optional[str]:
+    """Format a Unix timestamp as a local YYYY-MM-DD date."""
+    if timestamp is None:
+        return None
+    return datetime.fromtimestamp(timestamp).strftime('%Y-%m-%d')
+
+def _report_git(project_path: Union[str, Path], *args: str) -> Optional[str]:
+    """Run a read-only git command and return its output, or None if it
+    failed. The environment keeps git from refreshing the index, prompting,
+    or fetching missing objects for a partial clone."""
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
+    try:
+        result = subprocess.run(
+            ['git'] + list(args),
+            cwd=project_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding='utf-8',
+            errors='replace',
+            timeout=config.git_timeout,
+            env=env
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+def is_submodule(project_path: Union[str, Path]) -> bool:
+    """True if project_path is a git submodule: its .git is a file pointing
+    into the parent repo's .git/modules."""
+    git_path = Path(project_path) / '.git'
+    if not git_path.is_file():
+        return False
+    try:
+        return '/modules/' in git_path.read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return False
+
+def parse_status_v2(output: str) -> Dict:
+    """Parse `git status --porcelain=v2 --branch -z`. A file that's both
+    staged and modified is listed under both. .DS_Store is left out."""
+    status = {
+        'branch': None, 'upstream': None, 'ahead': None, 'behind': None,
+        'staged': [], 'modified': [], 'untracked': [], 'conflicted': [], 'changed_files': 0,
+    }
+    entries = iter(output.split('\0'))
+    for entry in entries:
+        if entry.startswith('# branch.head '):
+            head = entry[len('# branch.head '):]
+            status['branch'] = None if head == '(detached)' else head
+            continue
+        if entry.startswith('# branch.upstream '):
+            status['upstream'] = entry[len('# branch.upstream '):]
+            continue
+        if entry.startswith('# branch.ab '):
+            ahead, behind = entry[len('# branch.ab '):].split()
+            status['ahead'], status['behind'] = int(ahead), -int(behind)
+            continue
+
+        kinds = []
+        path = None
+        if entry.startswith('? '):
+            path, kinds = entry[2:], ['untracked']
+        elif entry.startswith('u '):
+            path, kinds = entry.split(' ', 10)[10], ['conflicted']
+        elif entry.startswith(('1 ', '2 ')):
+            renamed = entry.startswith('2 ')
+            path = entry.split(' ', 9 if renamed else 8)[-1]
+            if renamed:
+                next(entries, None)  # the old path follows as its own entry
+            if entry[2] != '.':
+                kinds.append('staged')
+            if entry[3] != '.':
+                kinds.append('modified')
+
+        if path is None or path.rsplit('/', 1)[-1] == '.DS_Store':
+            continue
+        status['changed_files'] += 1
+        for kind in kinds:
+            status[kind].append(path)
+    return status
+
+def _git_operation(git_dir: Path) -> Optional[str]:
+    """Name the unfinished git operation, if there is one."""
+    for marker, name in [('rebase-merge', 'rebase'), ('rebase-apply/applying', 'am'), ('rebase-apply', 'rebase'),
+                         ('MERGE_HEAD', 'merge'), ('CHERRY_PICK_HEAD', 'cherry-pick'),
+                         ('REVERT_HEAD', 'revert'), ('BISECT_LOG', 'bisect')]:
+        if (git_dir / marker).exists():
+            return name
+    return None
+
+def _collect_branches(project_path: Path, detached: bool) -> List[Dict]:
+    """List local branches (and a detached HEAD) with commits that aren't on
+    any remote."""
+    revisions = ['--branches'] + (['HEAD'] if detached else [])
+    total = _report_git(project_path, 'rev-list', '--count', *(revisions + ['--not', '--remotes']))
+    if total is None or total.strip() == '0':
+        return []
+
+    branches = []
+    refs = _report_git(project_path, 'for-each-ref', '--format=%(refname)', 'refs/heads') or ''
+    for ref in refs.splitlines():
+        count = _report_git(project_path, 'rev-list', '--count', ref, '--not', '--remotes')
+        if count is not None and int(count) > 0:
+            name = ref[len('refs/heads/'):]
+            pushed = _report_git(project_path, 'for-each-ref', '--count=1', f'refs/remotes/*/{name}')
+            branches.append({'name': name, 'commits': int(count), 'remote_differs': bool(pushed)})
+    if detached:
+        count = _report_git(project_path, 'rev-list', '--count', 'HEAD', '--not', '--branches', '--remotes')
+        if count is not None and int(count) > 0:
+            branches.append({'name': '(detached HEAD)', 'commits': int(count), 'remote_differs': False})
+    return branches
+
+def _collect_worktrees(project_path: Path, own_path: Path) -> List[Dict]:
+    """List the repo's other worktrees, each with its branch and change count."""
+    worktrees = []
+    output = _report_git(project_path, 'worktree', 'list', '--porcelain') or ''
+    for index, block in enumerate(output.strip().split('\n\n')):
+        fields = dict((line.split(' ', 1) + [''])[:2] for line in block.splitlines())
+        path = fields.get('worktree')
+        if index == 0 or not path or Path(path).resolve() == own_path:
+            continue  # git lists the main worktree first
+        status = _report_git(path, 'status', '--porcelain=v2', '--branch', '-z') if Path(path).is_dir() else None
+        branch = fields.get('branch', '')
+        worktrees.append({
+            'path': path,
+            'branch': branch[len('refs/heads/'):] if branch else None,
+            'changed_files': parse_status_v2(status)['changed_files'] if status is not None else None,
+            'missing': not Path(path).is_dir(),
+        })
+    return worktrees
+
+def collect_git_report(project_path: Union[str, Path]) -> Dict:
+    """Collect a project's git state. 'state' is 'ok', 'none' (not a repo) or
+    'error' (git failed or timed out, so nothing below it is known)."""
+    project_path = Path(project_path)
+    location = _report_git(project_path, 'rev-parse', '--absolute-git-dir', '--git-common-dir')
+    if location is None:
+        return {'state': 'error' if (project_path / '.git').exists() else 'none'}
+    status_output = _report_git(project_path, 'status', '--porcelain=v2', '--branch', '-z')
+    if status_output is None:
+        return {'state': 'error'}
+
+    git_dir, common_dir = location.splitlines()[:2]
+    git_dir = Path(git_dir)
+    common_dir = (project_path / common_dir).resolve()
+
+    report = {'state': 'ok'}
+    report.update(parse_status_v2(status_output))
+    report['detached'] = report['branch'] is None
+    report['submodule'] = is_submodule(project_path)
+    # Set when the project is a folder inside a bigger repo, whose state this is
+    report['repo_root'] = None
+    if not (project_path / '.git').exists():
+        report['repo_root'] = (_report_git(project_path, 'rev-parse', '--show-toplevel') or '').strip() or None
+    report['operation'] = _git_operation(git_dir)
+
+    report['last_commit'] = None
+    log = _report_git(project_path, 'log', '-1', '--no-show-signature', '--format=%h%x00%ct%x00%s')
+    if log and log.count('\0') >= 2:
+        commit_hash, timestamp, subject = log.rstrip('\n').split('\0', 2)
+        report['last_commit'] = {
+            'hash': commit_hash, 'date': _report_date(float(timestamp)), 'subject': _report_text(subject)}
+
+    remotes = _report_git(project_path, 'remote')
+    report['has_remote'] = bool(remotes.strip()) if remotes is not None else None
+    report['unpushed_branches'] = _collect_branches(project_path, report['detached'])
+
+    report['stashes'] = []
+    for line in (_report_git(project_path, 'stash', 'list', '--format=%ct%x00%gs') or '').splitlines():
+        timestamp, _, message = line.partition('\0')
+        report['stashes'].append({'date': _report_date(float(timestamp)), 'message': _report_text(message)})
+
+    report['worktrees'] = _collect_worktrees(project_path, project_path.resolve())
+
+    # Git keeps no fetch log; FETCH_HEAD's mtime is the last fetch or pull
+    fetched = []
+    for directory in {git_dir, common_dir}:
+        try:
+            fetched.append((directory / 'FETCH_HEAD').stat().st_mtime)
+        except OSError:
+            pass
+    report['last_fetch'] = _report_date(max(fetched)) if fetched else None
+    return report
+
+def find_markdown_files(project_path: Path) -> Tuple[List[Path], List[str]]:
+    """Find a project's own Markdown files, shallowest first. Returns them
+    with the relative paths of any too large to read."""
+    skip_dirs = REPORT_SKIP_DIRS | {name.lower() for name in
+                                   config.exclude_dirs + config.filter_dirs + config.report_skip_dirs}
+    found, too_large, seen = [], [], set()
+    for root, dirs, files in os.walk(str(project_path)):
+        dirs[:] = sorted(
+            name for name in dirs
+            if not name.startswith('.') and name.lower() not in skip_dirs
+            and not name.lower().startswith('demo-')
+            and not any(pattern in name for pattern in config.exclude_patterns)
+            and not os.path.exists(os.path.join(root, name, '.git'))
+        )
+        for name in files:
+            if not name.lower().endswith(('.md', '.markdown')) or _SENSITIVE_NAME_RE.search(name):
+                continue
+            path = Path(root) / name
+            try:
+                target = path.resolve()
+                # A symlink could point at anything, so its target is checked too
+                if (target in seen or not target.name.lower().endswith(('.md', '.markdown'))
+                        or _SENSITIVE_NAME_RE.search(target.name)):
+                    continue
+                seen.add(target)
+                if path.stat().st_size > REPORT_MAX_FILE_BYTES:
+                    too_large.append(str(path.relative_to(project_path)))
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            found.append(path)
+    found.sort(key=lambda path: (len(path.relative_to(project_path).parts), str(path).lower()))
+    return found, too_large
+
+def split_front_matter(text: str) -> Tuple[Dict[str, str], str]:
+    """Split YAML (---) or TOML (+++) front matter from a document. Returns
+    its top-level 'key: value' pairs as strings, and the body."""
+    match = re.match(r'\ufeff?(---|\+\+\+)[ \t]*\n(.*?)\n\1[ \t]*(?:\n|$)', text, re.DOTALL)
+    if not match:
+        return {}, text
+    separator = ':' if match.group(1) == '---' else '='
+    fields = {}
+    for line in match.group(2).split('\n'):
+        key, found, value = line.partition(separator)
+        if found and re.match(r'^\w[\w-]*\s*$', key):
+            value = re.sub(r'\s+#.*$', '', value).strip()
+            fields[key.strip().lower()] = value.strip('"\'')
+    return fields, text[match.end():]
+
+def markdown_lines(text: str) -> List[str]:
+    """Split Markdown into lines with front matter, fenced code and HTML
+    comments blanked out, keeping every line's number."""
+    _, body = split_front_matter(text)
+    front_lines = text[:len(text) - len(body)].count('\n')
+    lines = []
+    fence = None
+    for line in body.split('\n'):
+        match = re.match(r'^\s*(?:[-*+]\s+)?(`{3,}|~{3,})(.*)$', line)
+        if fence:
+            if match and match.group(1).startswith(fence) and not match.group(2).strip():
+                fence = None
+            lines.append('')
+        elif match and '`' not in match.group(2):
+            fence = match.group(1)
+            lines.append('')
+        else:
+            lines.append(line)
+    body = re.sub(r'(?<!`)<!--.*?-->', lambda m: '\n' * m.group(0).count('\n'), '\n'.join(lines), flags=re.DOTALL)
+    return [''] * front_lines + body.split('\n')
+
+def _plain_heading(title: str) -> str:
+    """Reduce a heading to the words that say what it is: no tags, emphasis
+    or trailing note ('Open #todo' and '**Open** (3)' both become 'open')."""
+    title = re.sub(r'(?:^|\s)#[\w/-]+', '', title)
+    title = re.sub(r'\s*\([^)]*\)', '', title)
+    return title.replace('*', '').replace('_', '').strip(' :.').lower()
+
+def _is_struck(text: str) -> bool:
+    """True if an item's text opens with a strikethrough."""
+    return bool(re.match(r'^[*_]*~~', text.strip()))
+
+def _snooze_date(text: str) -> Optional[str]:
+    """Return the date of a #snooze/YYYY-MM-DD tag, if it's a real one."""
+    match = _SNOOZE_RE.search(text)
+    if not match:
+        return None
+    try:
+        datetime.strptime(match.group(1), '%Y-%m-%d')
+    except ValueError:
+        return None
+    return match.group(1)
+
+def parse_plan(text: str, today: str) -> List[Dict]:
+    """Find the open items in a plan-type file, by section, in file order.
+
+    Open items are unchecked boxes anywhere, and plain top-level bullets under
+    an 'Open' heading. A #snooze date on a heading covers its section, unless
+    the item has its own. Repeats within a section count once: a merge
+    conflict lists the same items on both sides.
+    """
+    sections = []
+    headings = []  # (level, title, plain title, snooze date)
+    section = None
+    seen = set()
+    for number, line in enumerate(markdown_lines(text), 1):
+        heading = _HEADING_RE.match(line)
+        if heading:
+            level, title = len(heading.group(1)), heading.group(2)
+            headings = [h for h in headings if h[0] < level]
+            headings.append((level, title, _plain_heading(title), _snooze_date(title)))
+            section = None
+            continue
+
+        item = _LIST_ITEM_RE.match(line)
+        if not item:
+            continue
+        indent, box, item_text = item.groups()
+        if box is None:
+            # The nearest open-or-closed heading decides
+            states = [h[2] == 'open' for h in headings if h[2] == 'open' or _CLOSED_HEADING_RE.search(h[2])]
+            if indent or not states or not states[-1] or _NOTHING_RE.match(item_text):
+                continue
+        elif box != ' ':
+            continue
+        if not item_text.strip() or _is_struck(item_text):
+            continue
+
+        if section is None:
+            named = [h for h in headings if h[0] > 1] or headings
+            section = {
+                'heading': _report_text(' › '.join(h[1] for h in named)) if named else None,
+                'line': number, 'open': 0, 'snoozed': 0, 'due': 0, 'items': [],
+            }
+            sections.append(section)
+            seen = set()
+        key = ' '.join(item_text.split())
+        if key in seen:
+            continue
+        seen.add(key)
+
+        snooze = _snooze_date(item_text) or next((h[3] for h in reversed(headings) if h[3]), None)
+        section['open'] += 1
+        if snooze:
+            section['due' if snooze <= today else 'snoozed'] += 1
+        section['items'].append({
+            'line': number,
+            'text': _report_text(_SNOOZE_RE.sub('', item_text)),
+            'snooze': snooze,
+            'due': bool(snooze and snooze <= today),
+        })
+    return sections
+
+def has_plan_format(text: str) -> bool:
+    """True if parse_plan() can tell open from done in this file: it has a
+    checkbox or an 'Open' heading. In any other file, finding nothing open
+    says nothing about it."""
+    for line in markdown_lines(text):
+        heading, item = _HEADING_RE.match(line), _LIST_ITEM_RE.match(line)
+        if (heading and _plain_heading(heading.group(2)) == 'open') or (item and item.group(2)):
+            return True
+    return False
+
+def _question_heading_kind(plain: str, owner: str) -> Optional[str]:
+    """Classify a heading that may hold questions for the owner: 'open' if its
+    items are open by its own word, 'questions' if each has to read like a
+    question, None if it isn't one."""
+    if _CLOSED_HEADING_RE.search(plain):
+        return None
+    if re.match(r'^(?:open|still open|waiting(?: (?:on|for)\b.*)?|open (?:\w+ )?questions?\b.*)$', plain):
+        return 'open'
+    if re.match(r'^questions?(?:,.*)?$', plain):
+        return 'questions'
+    addressed = re.match(r'^questions? for (?:the )?([\w-]+)', plain)
+    if addressed and addressed.group(1) in {'me', 'you', 'user', 'owner', 'review', owner.lower()}:
+        return 'questions'
+    return None
+
+def _is_blank_answer(lines: List[str], index: int) -> bool:
+    """True if the 'Answer:' line at index is empty, with no answer written
+    below it instead."""
+    if _ANSWER_RE.match(lines[index]).group(1).strip():
+        return False
+    after = next((line for line in lines[index + 1:] if line.strip()), '')
+    return bool(not after or _HEADING_RE.match(after) or _LIST_ITEM_RE.match(after) or _ANSWER_RE.match(after)
+                or _QUESTION_PARAGRAPH_RE.match(after) or re.match(r'^\s*(?:-{3,}|\*{3,})\s*$', after))
+
+def _item_is_answered(lines: List[str]) -> bool:
+    """True if a question's lines show it's been dealt with."""
+    item = _LIST_ITEM_RE.match(lines[0])
+    text = item.group(3) if item else lines[0]
+    if (item and item.group(2) not in (None, ' ')) or _is_struck(text) or _NOTHING_RE.match(text):
+        return True
+    if any(_ANSWER_RE.match(line) and not _is_blank_answer(lines, index) for index, line in enumerate(lines)):
+        return True
+    return bool(_ANSWERED_RE.search(text) or any(_ANSWERED_RE.search(line.strip()) for line in lines[1:]))
+
+def parse_waiting(text: str, owner: str = '', plan_file: bool = False) -> Tuple[List[Dict], List[Dict]]:
+    """Find what a document is waiting on its owner for. Returns:
+
+    - blank 'Answer:' lines, each with its question. These are reliable.
+    - sections under headings such as 'Open questions', with the items that
+      don't look answered. These are a guess from the wording.
+
+    In a plan-type file, 'Open' holds work rather than questions, and
+    parse_plan() has it.
+    """
+    lines = markdown_lines(text)
+    blank_answers = []
+    asked_lines = set()
+    for index, line in enumerate(lines):
+        if not _ANSWER_RE.match(line) or not _is_blank_answer(lines, index):
+            continue
+        question = None
+        for back in range(index - 1, max(index - 30, -1), -1):
+            candidate = lines[back]
+            if not candidate.strip():
+                continue
+            if _ANSWER_RE.match(candidate):
+                break
+            question = back
+            if (_HEADING_RE.match(candidate) or _QUESTION_PARAGRAPH_RE.match(candidate)
+                    or re.match(r'^\s*(?:[-*+]|\d+[.)])\s', candidate)):
+                break
+        question_text = ''
+        if question is not None:
+            asked_lines.add(question)
+            question_text = re.sub(r'^\s*(?:#+|[-*+])\s+', '', lines[question])
+        blank_answers.append({'line': index + 1, 'question': _report_text(question_text)})
+
+    sections = []
+    stack = []  # (level, kind) of the enclosing headings
+    section = None
+    closed_rest = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        heading = _HEADING_RE.match(line)
+        if heading:
+            level, plain = len(heading.group(1)), _plain_heading(heading.group(2))
+            stack = [entry for entry in stack if entry[0] < level]
+            kind = _question_heading_kind(plain, owner)
+            if plan_file and plain == 'open':
+                kind = None
+            elif kind is None and stack and not _CLOSED_HEADING_RE.search(plain):
+                kind = stack[-1][1]  # a plain subheading stays in its section
+            stack.append((level, kind))
+            section = {'heading': _report_text(heading.group(2)), 'line': index + 1, 'open': 0, 'items': []}
+            closed_rest = False
+            index += 1
+            continue
+
+        kind = stack[-1][1] if stack else None
+        # 'Answered (Bruce, 2026-12-15):' above a list, or an introduction
+        # saying 'Questions 1 to 8: all as recommended'
+        if kind and re.match(r'^[*_]*(?:answered|decided|settled)\b.*:[*_]*\s*$|^[A-Z].*\ball as recommended\b',
+                             line, re.IGNORECASE):
+            closed_rest = True
+        is_list = bool(re.match(r'^(?:[-*+]|\d+[.)])\s', line))
+        if not kind or closed_rest or not (is_list or _QUESTION_PARAGRAPH_RE.match(line)):
+            index += 1
+            continue
+
+        # The item runs to the next item or heading. After a blank line, an
+        # unindented paragraph isn't part of a list item.
+        end = index + 1
+        while end < len(lines):
+            after = lines[end]
+            if (_HEADING_RE.match(after) or _QUESTION_PARAGRAPH_RE.match(after)
+                    or re.match(r'^(?:[-*+]|\d+[.)])\s', after)):
+                break
+            if is_list and after.strip() and not after[0].isspace() and not lines[end - 1].strip():
+                break
+            end += 1
+        block = lines[index:end]
+        asks = kind == 'open' or '?' in ' '.join(block) or re.search(r'\brecommend', ' '.join(block), re.IGNORECASE)
+        item = _LIST_ITEM_RE.match(line)
+        planned = plan_file and item and item.group(2)  # parse_plan() has its boxes
+        if asks and not planned and index not in asked_lines and not _item_is_answered(block):
+            if not section['open']:
+                sections.append(section)
+            section['open'] += 1
+            section['items'].append({
+                'line': index + 1,
+                'text': _report_text(re.sub(r'^(?:[-*+]\s+(?:\[ \]\s+)?|\d+[.)]\s+)', '', line)),
+            })
+        index = end
+    return blank_answers, sections
+
+def _is_writing(relative_path: Path, front_matter: Dict[str, str]) -> bool:
+    """True for a draft by front matter, or Markdown in a drafts, outline or
+    story folder."""
+    if front_matter.get('draft', '').lower() in ('true', 'yes'):
+        return True
+    if relative_path.stem.lower() in ('readme', '_index'):
+        return False
+    folders = {part.lower().lstrip('_') for part in relative_path.parts[:-1]}
+    return (bool(folders & {'draft', 'drafts', 'outline', 'outlines', 'story', 'stories'})
+            or bool(re.search(r'(?:^|\.)outline$', relative_path.stem, re.IGNORECASE)))
+
+def collect_documents_report(project_path: Union[str, Path], owner: str = '', today: Optional[str] = None) -> Dict:
+    """Read a project's Markdown once and collect open plan items, unanswered
+    questions and writing in progress."""
+    project_path = Path(project_path)
+    today = today or datetime.now().strftime('%Y-%m-%d')
+    files, skipped = find_markdown_files(project_path)
+    plan, uncounted, answers, questions, writing = [], [], [], [], []
+
+    for path in files:
+        relative = path.relative_to(project_path)
+        try:
+            text = path.read_text(encoding='utf-8', errors='replace').replace('\r\n', '\n')
+            modified = path.stat().st_mtime
+        except OSError:
+            skipped.append(str(relative))
+            continue
+        front_matter, body = split_front_matter(text)
+
+        plan_match = _PLAN_FILE_RE.match(path.stem)
+        if plan_match:
+            sections = parse_plan(text, today)
+            if sections:
+                plan.append({
+                    'file': str(relative),
+                    'kind': _PLAN_KINDS.get(plan_match.group(1).lower(), 'plan'),
+                    'open': sum(s['open'] for s in sections),
+                    'due': sum(s['due'] for s in sections),
+                    'snoozed': sum(s['snoozed'] for s in sections),
+                    'conflict_markers': bool(re.search(r'^<<<<<<< ', text, re.MULTILINE)),
+                    'due_items': [i for s in sections for i in s['items'] if i['due']][:REPORT_JSON_ITEMS],
+                    'sections': [dict(s, items=s['items'][:REPORT_JSON_ITEMS]) for s in sections],
+                })
+            elif not has_plan_format(text):
+                uncounted.append(str(relative))
+
+        if not path.stem.lower().startswith('changelog'):
+            blank, sections = parse_waiting(text, owner, bool(plan_match))
+            answers.extend(dict(item, file=str(relative)) for item in blank)
+            questions.extend((modified, dict(s, file=str(relative), items=s['items'][:REPORT_JSON_ITEMS]))
+                             for s in sections)
+
+        if _is_writing(relative, front_matter):
+            writing.append((modified, {
+                'file': str(relative),
+                'title': _report_text(front_matter['title']) if front_matter.get('title') else None,
+                'draft': front_matter.get('draft', '').lower() in ('true', 'yes'),
+                'words': len(body.split()),
+                'modified': _report_date(modified),
+            }))
+
+    questions.sort(key=lambda entry: entry[0], reverse=True)
+    writing.sort(key=lambda entry: entry[0], reverse=True)
+    return {
+        'plan': {
+            'open_items': sum(f['open'] for f in plan if f['kind'] == 'plan'),
+            'open_bugs': sum(f['open'] for f in plan if f['kind'] == 'bugs'),
+            'open_tests': sum(f['open'] for f in plan if f['kind'] == 'tests'),
+            'due': sum(f['due'] for f in plan),
+            'snoozed': sum(f['snoozed'] for f in plan),
+            'files': plan,
+            'uncounted_files': uncounted,
+        },
+        'waiting': {
+            'blank_answers': answers,
+            'possible_questions': sum(s['open'] for _, s in questions),
+            'sections': [s for _, s in questions],
+        },
+        'writing': [entry for _, entry in writing],
+        'skipped_files': skipped,
+    }
+
+def is_quiet_report(report: Dict) -> bool:
+    """True when a project is clean, pushed, and has nothing open."""
+    git = report['git']
+    if (git['state'] != 'ok' or git['changed_files'] or git['operation'] or git['ahead'] or git['behind']
+            or not git['has_remote'] or git['unpushed_branches'] or git['stashes'] or git['worktrees']
+            or (git['detached'] and not git['submodule'])):
+        return False
+    return not (report['plan']['files'] or report['waiting']['blank_answers']
+                or report['waiting']['sections'] or report['writing'] or report['skipped_files'])
+
+def _report_owner() -> str:
+    """First name of the person the questions are for: config.report_owner,
+    or git's user.name."""
+    name = config.report_owner or _report_git(Path.home(), 'config', '--get', 'user.name') or ''
+    return name.split()[0] if name.split() else ''
+
+def filter_report_projects(projects: List[Dict]) -> List[Dict]:
+    """Drop projects the report covers under another one: a repo's own
+    subfolders and submodules, and its linked worktrees."""
+    repos = {Path(p['path']).resolve() for p in projects if (Path(p['path']) / '.git').exists()}
+    kept = []
+    for project in projects:
+        path = Path(project['path']).resolve()
+        in_repo = any(parent in repos for parent in path.parents)
+        if in_repo and (not (path / '.git').exists() or is_submodule(path)):
+            continue
+        if is_linked_worktree(path):
+            common_dir = _report_git(path, 'rev-parse', '--git-common-dir')
+            if common_dir and (path / common_dir.strip()).resolve().parent in repos:
+                continue
+        kept.append(project)
+    return kept
+
+def add_report_data(projects: List[Dict]) -> None:
+    """Add a 'report' dict to each project, in place.
+
+    A clean clone at the same commit as one already covered (see
+    mark_duplicate_projects) has the same documents, so it points there with
+    'same_as' instead of repeating them.
+    """
+    owner = _report_owner()
+    covered = {}
+    for project in projects:
+        path = Path(project['path'])
+        git = collect_git_report(path)
+        report = {'git': git, 'same_as': None}
+        commit = git['last_commit']['hash'] if git.get('last_commit') else None
+        if project.get('is_duplicate') and commit and not git['changed_files']:
+            report['same_as'] = next((other for other in project['duplicate_paths'] if covered.get(other) == commit),
+                                     None)
+        if report['same_as']:
+            report.update({
+                'plan': {'open_items': 0, 'open_bugs': 0, 'open_tests': 0, 'due': 0, 'snoozed': 0,
+                         'files': [], 'uncounted_files': []},
+                'waiting': {'blank_answers': [], 'possible_questions': 0, 'sections': []},
+                'writing': [], 'skipped_files': [],
+            })
+        else:
+            report.update(collect_documents_report(path, owner))
+            if commit and not git['changed_files']:
+                covered[str(project['path'])] = commit
+        report['quiet'] = is_quiet_report(report)
+        project['report'] = report
+        project['repo_url'] = clean_remote_url(project.get('repo_url'))
+
+def _count(number: int, noun: str) -> str:
+    """'1 stash', '2 stashes'."""
+    if number == 1:
+        return f'1 {noun}'
+    return f"{number} {noun}{'es' if noun.endswith(('sh', 'ch')) else 's'}"
+
+def _capped(entries: List[str], total: Optional[int] = None) -> str:
+    """Join entries up to config.report_max_items, saying how many are left out."""
+    shown = entries[:config.report_max_items]
+    total = len(entries) if total is None else total
+    more = f', and {total - len(shown)} more' if total > len(shown) else ''
+    return ', '.join(shown) + more
+
+def _code(text: str) -> str:
+    """Format a path or branch as inline code."""
+    return '`' + _report_text(text, 300).replace('`', "'") + '`'
+
+def _branch_text(git: Dict) -> str:
+    """The branch for display, or what stands in for one."""
+    if git['state'] != 'ok':
+        return 'git failed' if git['state'] == 'error' else 'not a git repo'
+    if git['detached']:
+        return 'detached (submodule)' if git['submodule'] else 'detached'
+    return _report_text(git['branch'])
+
+def _other_unpushed_branches(git: Dict) -> List[Dict]:
+    """Unpushed branches, without the current one when 'ahead' covers it."""
+    return [b for b in git['unpushed_branches'] if not (b['name'] == git['branch'] and git['ahead'])]
+
+def _git_summary(git: Dict) -> str:
+    """One table cell of git state."""
+    if git['state'] != 'ok':
+        return 'unknown' if git['state'] == 'error' else '-'
+    parts = []
+    if git['operation']:
+        parts.append(f"unfinished {git['operation']}")
+    if git['conflicted']:
+        parts.append(_count(len(git['conflicted']), 'conflict'))
+    if git['changed_files']:
+        parts.append(f"{git['changed_files']} changed")
+    if git['ahead']:
+        parts.append(f"ahead {git['ahead']}")
+    if git['behind']:
+        parts.append(f"behind {git['behind']}")
+    if git['has_remote'] is False:
+        parts.append('no remote')
+    elif _other_unpushed_branches(git):
+        parts.append(f"{_count(len(_other_unpushed_branches(git)), 'branch')} unpushed")
+    if git['stashes']:
+        parts.append(_count(len(git['stashes']), 'stash'))
+    if git['worktrees']:
+        parts.append(_count(len(git['worktrees']), 'worktree'))
+    return ', '.join(parts) or 'clean'
+
+def _format_git_section(git: Dict, project_path: Path) -> List[str]:
+    """Markdown bullets for a project's git state."""
+    if git['state'] == 'none':
+        return ['- Not a git repo']
+    if git['state'] == 'error':
+        return ['- Git failed or timed out here, so its state is unknown']
+
+    lines = []
+    if git['repo_root']:
+        lines.append(f"- Part of the repo at {_code(git['repo_root'])}; this is that repo's state")
+    if git['operation']:
+        lines.append(f"- **Unfinished {git['operation']}**")
+    for kind in ('conflicted', 'staged', 'modified', 'untracked'):
+        if git[kind]:
+            lines.append(f"- {len(git[kind])} {kind}: {_capped([_code(path) for path in git[kind]])}")
+    if not git['changed_files']:
+        lines.append('- No uncommitted changes')
+
+    fetched = f"last fetch {git['last_fetch']}" if git['last_fetch'] else 'no fetch recorded'
+    if git['has_remote'] is False:
+        lines.append('- **No remote**: every commit is only on this machine')
+    elif git['upstream'] and git['ahead'] is None:
+        lines.append(f"- Upstream {_code(git['upstream'])} is gone ({fetched})")
+    elif git['upstream']:
+        state = (f"Ahead {git['ahead']}, behind {git['behind']}" if git['ahead'] or git['behind'] else 'Up to date')
+        lines.append(f"- {state} against {_code(git['upstream'])} ({fetched})")
+    elif not git['detached']:
+        lines.append(f"- The branch has no upstream ({fetched})")
+    if git['has_remote'] and _other_unpushed_branches(git):
+        branches = []
+        for branch in _other_unpushed_branches(git):
+            note = ', and the remote has a different version' if branch['remote_differs'] else ''
+            branches.append(f"{_code(branch['name'])} ({branch['commits']}{note})")
+        lines.append(f"- Branches with commits on no remote: {_capped(branches)}")
+    if git['stashes']:
+        stashes = [f"{stash['date']} {stash['message']}" for stash in git['stashes']]
+        lines.append(f"- {_count(len(stashes), 'stash')}: {_capped(stashes)}")
+    if git['worktrees']:
+        lines.append(f"- {_count(len(git['worktrees']), 'linked worktree')}")
+        for tree in git['worktrees'][:config.report_max_items]:
+            state = 'clean'
+            if tree['missing']:
+                state = 'folder missing'
+            elif tree['changed_files'] is None:
+                state = 'state unknown'
+            elif tree['changed_files']:
+                state = f"{tree['changed_files']} changed"
+            try:
+                path = str(Path(tree['path']).relative_to(project_path.resolve()))
+            except ValueError:
+                path = tree['path']
+            lines.append(f"  - {_code(path)} on {_code(tree['branch'] or 'detached')}, {state}")
+        if len(git['worktrees']) > config.report_max_items:
+            lines.append(f"  - and {len(git['worktrees']) - config.report_max_items} more")
+    return lines
+
+def _format_plan_section(plan: Dict) -> List[str]:
+    """Markdown bullets for open plan items: each file's first open section
+    in full, the rest as counts."""
+    limit = config.report_max_items
+    lines = []
+    due = [(f['file'], item) for f in plan['files'] for item in f['due_items']]
+    if plan['due']:
+        lines.append(f"- **Snoozed until a date that's passed: {plan['due']}**")
+        for file, item in due[:limit]:
+            lines.append(f"  - {item['snooze']}: {item['text']} ({_code(file + ':' + str(item['line']))})")
+        if plan['due'] > limit:
+            lines.append(f"  - and {plan['due'] - limit} more")
+
+    for file in plan['files'][:config.report_max_files]:
+        noun = {'bugs': 'open bug', 'tests': 'open test'}.get(file['kind'])
+        notes = [_count(file['open'], noun) if noun else f"{file['open']} open"]
+        if file['snoozed']:
+            notes.append(f"{file['snoozed']} of them snoozed")
+        if file['conflict_markers']:
+            notes.append('has conflict markers, so the count may be off')
+        lines.append(f"- {_code(file['file'])}: {', '.join(notes)}")
+
+        # Items snoozed to a later date are counted, not listed
+        active = [s for s in file['sections'] if s['open'] > s['snoozed']]
+        if not active:
+            continue
+        first = active[0]
+        waiting = [item for item in first['items'] if not item['snooze'] or item['due']]
+        lines.append(f"  - First open section: {first['heading'] or '(no heading)'}, {first['open']} open")
+        for item in waiting[:limit]:
+            lines.append(f"    - {item['text']} ({_code(file['file'] + ':' + str(item['line']))})")
+        left = first['open'] - first['snoozed'] - len(waiting[:limit])
+        if left > 0:
+            lines.append(f"    - and {left} more")
+        if len(active) > 1:
+            later = [f"{s['heading'] or '(no heading)'} ({s['open']})" for s in active[1:]]
+            lines.append(f"  - Then: {_capped(later)}")
+
+    rest = plan['files'][config.report_max_files:]
+    if rest:
+        lines.append(f"- and {_count(len(rest), 'more file')} with {sum(f['open'] for f in rest)} open")
+    if plan['uncounted_files']:
+        lines.append(f"- Not counted, no checkboxes: {_capped([_code(path) for path in plan['uncounted_files']])}")
+    return lines
+
+def _format_waiting_section(waiting: Dict) -> List[str]:
+    """Markdown bullets for blank answers and possibly open questions."""
+    limit = config.report_max_items
+    lines = []
+    answers = waiting['blank_answers']
+    if answers:
+        lines.append(f"- {_count(len(answers), 'blank answer')}")
+        for item in answers[:limit]:
+            question = item['question'] or '(no question found)'
+            lines.append(f"  - {question} ({_code(item['file'] + ':' + str(item['line']))})")
+        if len(answers) > limit:
+            files = len({item['file'] for item in answers})
+            lines.append(f"  - and {len(answers) - limit} more, in {_count(files, 'file')} overall")
+    sections = waiting['sections']
+    if sections:
+        lines.append(f"- {waiting['possible_questions']} possibly open, going by headings")
+        for section in sections[:limit]:
+            lines.append(f"  - {_code(section['file'] + ':' + str(section['line']))} {section['heading']}: "
+                         f"{section['open']}, first \"{_report_text(section['items'][0]['text'], 100)}\"")
+        if len(sections) > limit:
+            left = sum(s['open'] for s in sections[limit:])
+            lines.append(f"  - and {left} more in {_count(len(sections) - limit, 'other section')}")
+    return lines
+
+def _format_writing_section(writing: List[Dict]) -> List[str]:
+    """Markdown bullets for writing in progress, newest first."""
+    lines = []
+    for entry in writing[:config.report_max_items]:
+        title = f" {entry['title']}" if entry['title'] else ''
+        kind = 'draft, ' if entry['draft'] else ''
+        lines.append(f"- {_code(entry['file'])}{title}: {kind}{_count(entry['words'], 'word')}, "
+                     f"modified {entry['modified']}")
+    if len(writing) > config.report_max_items:
+        lines.append(f"- and {len(writing) - config.report_max_items} more")
+    return lines
+
+def _commit_text(git: Dict) -> str:
+    """The last commit's date, hash and subject."""
+    commit = git.get('last_commit')
+    if not commit:
+        return 'no commits'
+    return f"last commit {commit['date']} {_code(commit['hash'])} {_report_text(commit['subject'], 100)}"
+
+def format_report(projects: List[Dict], scan_path: Path) -> str:
+    """Render the report as Markdown. Projects need add_report_data() first."""
+    busy = [p for p in projects if not p['report']['quiet']]
+    quiet = [p for p in projects if p['report']['quiet']]
+    lines = [
+        f'# Where things stand: {_report_text(str(scan_path), 300)}',
+        '',
+        f"{_count(len(projects), 'project')}, {len(quiet)} quiet. Gathered by `p` {VERSION} on "
+        f"{datetime.now().strftime('%Y-%m-%d %H:%M')}.",
+        '',
+        "Nothing was fetched, so ahead and behind are as of each repo's last fetch. Open items and questions "
+        'are found by pattern: check the cited line before relying on one.',
+    ]
+
+    if busy:
+        lines += ['', '| Project | Branch | Git | Open | Bugs | Tests | Due | Blank answers | Possible questions | Writing |',
+                  '|---|---|---|---:|---:|---:|---:|---:|---:|---:|']
+        for project in busy:
+            report = project['report']
+            cells = [
+                _report_text(project['folder'], 300), _branch_text(report['git']), _git_summary(report['git']),
+                report['plan']['open_items'], report['plan']['open_bugs'], report['plan']['open_tests'],
+                report['plan']['due'], len(report['waiting']['blank_answers']), report['waiting']['possible_questions'],
+                len(report['writing']),
+            ]
+            lines.append('| ' + ' | '.join(str(cell).replace('|', '\\|') for cell in cells) + ' |')
+
+    for project in busy:
+        report = project['report']
+        name = _report_text(project['name'], 80)
+        lines += ['', f"## {_report_text(project['folder'], 300)}", '']
+        lines.append(' · '.join(
+            ([name] if name != project['folder'] else [])
+            + [_code(str(project['path'])), f"branch {_branch_text(report['git'])}"
+               if report['git']['state'] == 'ok' else _branch_text(report['git'])]
+            + ([_commit_text(report['git'])] if report['git']['state'] == 'ok' else [])))
+        if project.get('is_duplicate'):
+            others = ', '.join(_code(path) for path in project['duplicate_paths'])
+            same = '. Same commit, so its plans and writing are listed there' if report['same_as'] else ''
+            lines += ['', f'Another clone of the same remote is at {others}{same}.']
+        for title, body in [
+            ('Git', _format_git_section(report['git'], Path(project['path']))),
+            ('Plan', _format_plan_section(report['plan'])),
+            ('Waiting on the owner', _format_waiting_section(report['waiting'])),
+            ('Writing', _format_writing_section(report['writing'])),
+        ]:
+            if body:
+                lines += ['', f'### {title}', ''] + body
+        if report['skipped_files']:
+            lines += ['', f"Not read (too large or unreadable): "
+                          f"{_capped([_code(path) for path in report['skipped_files']])}"]
+
+    if quiet:
+        lines += ['', '## Quiet', '', 'Clean, pushed, and nothing found open.', '']
+        for project in quiet:
+            git = project['report']['git']
+            clone = f" (clone of {_code(project['report']['same_as'])})" if project['report']['same_as'] else ''
+            line = f"- {_report_text(project['folder'], 300)}{clone}: {_branch_text(git)}, {_commit_text(git)}"
+            uncounted = project['report']['plan']['uncounted_files']
+            if uncounted:
+                line += f" (not counted, no checkboxes: {_capped([_code(path) for path in uncounted])})"
+            lines.append(line)
+    return '\n'.join(lines)
+
 def main():
     parser = argparse.ArgumentParser(description='Summarize projects in a directory')
     parser.add_argument('folder', nargs='?', default='.', help='Directory to scan (default: current directory)')
@@ -2539,6 +3504,9 @@ def main():
     output_format.add_argument('--preview', action='store_true',
                        help='Generate an HTML preview page (<folder>/index.html) with sortable columns, '
                             'a filter box, and tooltips, and open it in a browser')
+    parser.add_argument('--report', action='store_true',
+                       help='Print a Markdown status report: git state, open plan items, unanswered questions, and '
+                            'drafts. With -j, add the same data to the JSON')
     parser.add_argument('-V', '--verbose', action='store_true', help='Show debug information about sources of TODOs, issues, and technologies')
     parser.add_argument('--no-progress', action='store_true', help='Disable progress indicators')
     parser.add_argument('--exclude', action='append', help='Additional directories to exclude (can be used multiple times)')
@@ -2547,6 +3515,14 @@ def main():
     parser.add_argument('-v', '--version', action='version', version=f'p {VERSION}')
     
     args = parser.parse_args()
+    if args.report and (args.csv or args.preview):
+        parser.error('--report works on its own or with -j/--json, not with --csv or --preview')
+
+    if args.report:
+        # Covers the ordinary scan's git calls too: `git status` would
+        # otherwise refresh the index of every scanned repo
+        os.environ['GIT_OPTIONAL_LOCKS'] = '0'
+        os.environ['GIT_NO_LAZY_FETCH'] = '1'
     
     # Apply command line exclusions to config
     if args.exclude:
@@ -2575,6 +3551,8 @@ def main():
         sys.exit(1)
     
     projects = scan_projects(scan_path, collect_debug=args.verbose)
+    if args.report:
+        projects = filter_report_projects(projects)
     mark_duplicate_projects(projects)
 
     if not projects:
@@ -2598,6 +3576,9 @@ def main():
     else:  # importance (default)
         projects.sort(key=lambda p: p['importance_score'], reverse=True)
     
+    if args.report:
+        add_report_data(projects)
+
     # Output results
     if args.json:
         # Convert Path objects and sets to strings for JSON serialization
@@ -2626,6 +3607,8 @@ def main():
             "total_projects": len(projects)
         }
         print(json.dumps(output, indent=2))
+    elif args.report:
+        print(format_report(projects, scan_path))
     elif args.csv:
         print(format_csv(projects), end='')
     elif args.preview:
